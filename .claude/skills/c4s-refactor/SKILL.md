@@ -21,7 +21,7 @@ Execution is downstream: a human continues the spec plan thread, and the
 **CLI only — never call `curl` or the HTTP API directly.**
 
 This skill is bound to one specification project — every `c4s` command below
-carries its identity (`--project 'agent-adapters' --workspace 'default'`), so it works from any cwd. Do NOT `cd`
+carries its identity (`--server 'http://localhost:4508' --project 'agent-adapters-spec'`), so it works from any cwd. Do NOT `cd`
 into the spec repo; the identity is baked in, not derived from cwd.
 
 ## Input — a topic is required
@@ -43,11 +43,11 @@ Read the spec through the `c4s` reader — see the `c4s-spec-reader` skill for t
 full command reference. In short:
 
 ```sh
-c4s catalog --project 'agent-adapters' --workspace 'default'                                   # entity types + schemas
-c4s list-tags --project 'agent-adapters' --workspace 'default'                                 # tags + counts
-c4s list-slugs --type endpoint --project 'agent-adapters' --workspace 'default'                # slugs for a type
-c4s single_element --type endpoint --slug <x> --project 'agent-adapters' --workspace 'default'
-c4s resolve modules/<module>.md --project 'agent-adapters' --workspace 'default'               # expand a page's tags inline
+c4s catalog --server 'http://localhost:4508' --project 'agent-adapters-spec'                                   # entity types + schemas
+c4s list-tags --server 'http://localhost:4508' --project 'agent-adapters-spec'                                 # tags + counts
+c4s list-slugs --type endpoint --server 'http://localhost:4508' --project 'agent-adapters-spec'                # slugs for a type
+c4s single_element --type endpoint --slug <x> --server 'http://localhost:4508' --project 'agent-adapters-spec'
+c4s resolve modules/<module>.md --server 'http://localhost:4508' --project 'agent-adapters-spec'               # expand a page's tags inline
 ```
 
 **CLI-only — no filesystem fallback.** If `c4s` isn't installed, STOP and ask
@@ -91,7 +91,7 @@ exactly one bucket:
 ```sh
 c4s ask "Spec drift on <topic>: <description>. Create a plan of specification \
 changes — list the entities/pages to change and the exact edits. Plan only, do \
-not execute." --project 'agent-adapters' --workspace 'default'
+not execute." --server 'http://localhost:4508' --project 'agent-adapters-spec'
 ```
 
 **Record the returned `threadId`.** This skill does **not** apply the plan — a human
@@ -110,7 +110,7 @@ body from your message:
 
 ```sh
 c4s agent "Code drift on <topic>: the spec says Y but the code does X. <what \
-the implementer must change and why>" --ct brief --source analysis --project 'agent-adapters' --workspace 'default'
+the implementer must change and why>" --ct brief --source analysis --server 'http://localhost:4508' --project 'agent-adapters-spec'
 ```
 
 The command prints the created brief's path — record it for handing off to
@@ -134,7 +134,7 @@ Print and **finish** (no execution):
   the skill can still read the spec and analyze the code, but it **cannot route the
   fix** (`c4s ask` / `c4s agent` delegate the turn to the server). The read-only
   `resolve` / `list-*` / `single_element` commands do not need a server.
-- **The identity is baked in — never `cd`.** `--project 'agent-adapters' --workspace 'default'` is injected into every
+- **The identity is baked in — never `cd`.** `--server 'http://localhost:4508' --project 'agent-adapters-spec'` is injected into every
   command above; `cd`-ing into the spec repo is unnecessary and, if it's reached
   through a symlink, can even break resolution.
 - **`c4s ask` is read-only** — it yields a plan only and never mutates the spec;

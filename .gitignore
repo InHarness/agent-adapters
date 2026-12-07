@@ -5,3 +5,10 @@ dist/
 .env
 .DS_Store
 PLAN-*.md
+
+# claude4spec workspace (codebase project)
+.claude4spec/local/
+pages/
+.worktrees/
+# release skill: symlink into the monorepo skills/ (never public)
+.claude/skills/release-process
