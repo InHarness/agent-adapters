@@ -35,6 +35,7 @@ import {
   GATING_SHELL_SYSTEM_PROMPT,
   assertNoToolFromGroup,
   assertToolPolicyRefusal,
+  assertMemberlessAccepted,
   collectE2E,
 } from './shared.js';
 import { assertNormalization } from '../normalization.js';
@@ -231,6 +232,22 @@ describe.skipIf(!HAS_API_KEY || !HAS_CLI)('opencode-openrouter e2e', () => {
   // server-side, so a denied tool is REFUSED BEFORE EXECUTION rather than merely
   // hidden from the model.
   describe('tool-gating (server-side permission buckets)', () => {
+    // No bucket exists for these groups at the confirmed server version: nothing
+    // to remove, so the deny is accepted rather than refused (M18 L2).
+    it('accepts a deny of the memberless groups and runs', async () => {
+      const groups = ['orchestration', 'product-surface', 'mcp-resources'] as const;
+      const events = await collectE2E(
+        createAdapter('opencode-openrouter').execute({
+          prompt: SIMPLE_PROMPT,
+          systemPrompt: SIMPLE_SYSTEM_PROMPT,
+          model: 'claude-sonnet-4',
+          maxTurns: 1,
+          disallowedToolGroups: [...groups],
+        }),
+      );
+      assertMemberlessAccepted(events, 'opencode-openrouter', groups);
+    }, 120_000);
+
     it('a denied `shell` is unusable for the whole run', async () => {
       const { dir, cleanup } = createPlanModeTmpDir();
       try {

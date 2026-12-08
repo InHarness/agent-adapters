@@ -38,6 +38,7 @@ import {
   GATING_WEB_PROMPT,
   assertNoToolFromGroup,
   assertToolPolicyRefusal,
+  assertMemberlessAccepted,
   collectE2E,
 } from './shared.js';
 import { assertNormalization } from '../normalization.js';
@@ -277,6 +278,22 @@ describe.skipIf(!HAS_API_KEY)('gemini e2e', () => {
   // Exclusion happens when the tool registry is built — BEFORE the approval
   // policy runs — so a denied tool is never registered at all.
   describe('tool-gating (excludeTools at registry build time)', () => {
+    // No registry entry belongs to these groups at the pin: `excludeTools` stays
+    // empty for them and the deny is accepted rather than refused (M18 L2).
+    it('accepts a deny of the memberless groups and runs', async () => {
+      const groups = ['orchestration', 'product-surface', 'mcp-resources'] as const;
+      const events = await collectE2E(
+        createAdapter('gemini').execute({
+          prompt: SIMPLE_PROMPT,
+          systemPrompt: SIMPLE_SYSTEM_PROMPT,
+          model: 'gemini-2.5-flash',
+          maxTurns: 1,
+          disallowedToolGroups: [...groups],
+        }),
+      );
+      assertMemberlessAccepted(events, 'gemini', groups);
+    }, 120_000);
+
     it('a denied `shell` is unusable for the whole run', async () => {
       const { dir, cleanup } = createPlanModeTmpDir();
       try {

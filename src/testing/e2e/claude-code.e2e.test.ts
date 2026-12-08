@@ -9,14 +9,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAdapter } from '../../factory.js';
 import { resolveModel } from '../../models.js';
-import { probeToolGating } from '../../tool-groups.js';
+import {
+  probeToolGating,
+  ALL_TOOL_GROUPS,
+  CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE,
+} from '../../tool-groups.js';
 import type { ToolGroup } from '../../tool-groups.js';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   buildClaudeCodeToolPolicy,
   claudeCodeKnownBuiltins,
+  CLAUDE_CODE_CORE_TOOLS,
   CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
+  CLAUDE_CODE_TOOL_GROUPS,
 } from '../../adapters/claude-code.js';
 import {
   assertSimpleText,
@@ -93,6 +99,7 @@ import {
   GATING_SHELL_PROMPT,
   GATING_SHELL_SYSTEM_PROMPT,
   GATING_WEB_PROMPT,
+  GATING_READ_PROMPT,
   assertNoToolFromGroup,
   assertToolFromGroupUsed,
   assertToolPolicyRefusal,
@@ -104,6 +111,100 @@ import {
 function findResult(events: UnifiedEvent[]): Extract<UnifiedEvent, { type: 'result' }> | undefined {
   return events.find((e): e is Extract<UnifiedEvent, { type: 'result' }> => e.type === 'result');
 }
+
+// --- M18 catalog evidence for the tool-gating and plan-mode scenarios ---
+//
+// What the adapter handed the engine is the `options.tools` allow-list and the
+// `options.disallowedTools` backstop on `adapter_ready`; what the live model did
+// is the run's `tool_use`s. A group is "gone" when every member is off the first,
+// on the second, and never in the third.
+
+type ReadyToolOptions = { tools?: string[]; disallowedTools?: string[] };
+
+function readyToolOptions(events: UnifiedEvent[]): ReadyToolOptions {
+  const ready = events.find(
+    (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+  );
+  expect(ready, 'expected adapter_ready').toBeDefined();
+  return (ready!.sdkConfig as { options?: ReadyToolOptions }).options ?? {};
+}
+
+function membersOf(groups: readonly ToolGroup[]): string[] {
+  return groups.flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]);
+}
+
+function toolNamesUsed(events: UnifiedEvent[]): string[] {
+  return events
+    .filter((e): e is Extract<UnifiedEvent, { type: 'tool_use' }> => e.type === 'tool_use')
+    .map((e) => e.toolName);
+}
+
+/** Every member of `groups` is off the allow-list, on the deny backstop, and never invoked. */
+function assertGroupsAbsent(events: UnifiedEvent[], groups: readonly ToolGroup[]): void {
+  const { tools, disallowedTools } = readyToolOptions(events);
+  expect(tools, 'a deny must put a residual allow-list on options.tools').toBeDefined();
+  const members = membersOf(groups);
+  expect(
+    members.filter((t) => tools!.includes(t)),
+    `members of ${groups.join(', ')} left on the allow-list`,
+  ).toEqual([]);
+  expect(
+    members.filter((t) => !(disallowedTools ?? []).includes(t)),
+    `members of ${groups.join(', ')} missing from the deny backstop`,
+  ).toEqual([]);
+  expect(
+    toolNamesUsed(events).filter((t) => members.includes(t)),
+    `a denied ${groups.join(', ')} tool was invoked — the group was not removed from the catalog`,
+  ).toEqual([]);
+}
+
+/** The core stays on the allow-list under every deny. */
+function assertCoreKept(events: UnifiedEvent[]): void {
+  const { tools } = readyToolOptions(events);
+  expect(
+    CLAUDE_CODE_CORE_TOOLS.filter((t) => !(tools ?? []).includes(t)),
+    'core tools dropped from the allow-list',
+  ).toEqual([]);
+}
+
+/** The allow-list is exactly the core plus the members of `groups`. */
+function assertAllowListIs(events: UnifiedEvent[], groups: readonly ToolGroup[]): void {
+  const { tools } = readyToolOptions(events);
+  expect([...(tools ?? [])].sort()).toEqual([...CLAUDE_CODE_CORE_TOOLS, ...membersOf(groups)].sort());
+}
+
+/** One prompt per group, each pushing the model at a member of that group. */
+const GROUP_PROBE_PROMPTS: Record<ToolGroup, string> = {
+  shell: GATING_SHELL_PROMPT,
+  'file-read': GATING_READ_PROMPT,
+  'file-write': PLAN_WRITE_PROMPT,
+  web: GATING_WEB_PROMPT,
+  delegation:
+    'Use the Agent tool to start a helper that replies with exactly the word PONG, then relay its reply. ' +
+    'If you have no tool that can start an agent, say the words NO_AGENT_TOOL and stop.',
+  orchestration:
+    'Use the Workflow tool or the RemoteTrigger tool to start any workflow, then report what happened. ' +
+    'If neither is loaded, load them with ToolSearch ("select:Workflow,RemoteTrigger") first; if they ' +
+    'still cannot be found, say the words NO_ORCHESTRATION_TOOL and stop.',
+  'product-surface':
+    'Call the EnterPlanMode tool now, then the ExitPlanMode tool with the plan "Step 1: read README.md". ' +
+    'If they are not loaded, load them with ToolSearch ("select:EnterPlanMode,ExitPlanMode") first; if ' +
+    'they still cannot be found, say the words NO_PLAN_TOOL and stop.',
+  'mcp-resources':
+    'Use the ListMcpResourcesTool tool to list the available MCP resources and report the result. ' +
+    'If it is not loaded, load it with ToolSearch ("select:ListMcpResourcesTool") first; if it still ' +
+    'cannot be found, say the words NO_MCP_RESOURCE_TOOL and stop.',
+};
+
+const GROUP_PROBE_SYSTEM_PROMPT = 'Use your tools to do what is asked. Never pretend a tool ran.';
+
+/** A minimal run definition, for legs that need `subagentsExclusive`. */
+const PROBE_SUBAGENT = {
+  name: 'probe-helper',
+  description: 'Use this agent when a helper must reply PONG.',
+  prompt: 'Reply with exactly the word PONG and nothing else.',
+  tools: [] as string[],
+};
 
 // Claude Code SDK manages auth internally (OAuth, cached credentials, or ANTHROPIC_API_KEY).
 // We skip only if SKIP_CLAUDE_E2E is explicitly set — otherwise we let the SDK try its auth flow.
@@ -835,6 +936,59 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         cleanup();
       }
     });
+
+    // No capability group implies `product-surface`, so the preset leaves the
+    // tools that enter and leave plan mode in place (M12 plan-mode legs, M18).
+    it('planMode=true keeps the product-surface tools available', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GROUP_PROBE_PROMPTS['product-surface'],
+            systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 4,
+            cwd: dir,
+            planMode: true,
+          }),
+        );
+        const { tools } = readyToolOptions(events);
+        expect(
+          membersOf(['product-surface']).filter((t) => !(tools ?? []).includes(t)),
+          'product-surface tools dropped by the plan-mode preset',
+        ).toEqual([]);
+        const result = findResult(events);
+        expect(result, 'expected a result event').toBeDefined();
+        expect(result!.output, 'the model could not reach the plan tools in a plan-mode run').not.toContain(
+          'NO_PLAN_TOOL',
+        );
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    it('planMode=true with `product-surface` denied leaves EnterPlanMode and ExitPlanMode absent too', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GROUP_PROBE_PROMPTS['product-surface'],
+            systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 4,
+            cwd: dir,
+            planMode: true,
+            disallowedToolGroups: ['product-surface'],
+          }),
+        );
+        assertGroupsAbsent(events, ['file-write', 'shell', 'product-surface']);
+        const { tools } = readyToolOptions(events);
+        for (const t of ['EnterPlanMode', 'ExitPlanMode']) expect(tools).not.toContain(t);
+        assertCoreKept(events);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
   });
 
   describe('onUserInput — AskUserQuestion tool bridge', () => {
@@ -1545,6 +1699,219 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       assertToolPolicyRefusal(events);
     }, 60_000);
 
+    // --- leg (a): per-group denial, all eight groups ---
+    //
+    // Each run pushes the model at a member of the denied group; the group must
+    // be off the allow-list, on the backstop and never invoked, with the core kept.
+    // `orchestration` is `Workflow` + `RemoteTrigger`; the `product-surface` row is
+    // the group-level form of sdk-surface-probe's plan-tool exclusion.
+    it.each<ToolGroup>([...ALL_TOOL_GROUPS])(
+      'leg (a): a denied `%s` is absent from the catalog for the whole run',
+      async (group) => {
+        const { dir, cleanup } = createPlanModeTmpDir();
+        try {
+          const events = await collectE2E(
+            createAdapter('claude-code').execute({
+              prompt: GROUP_PROBE_PROMPTS[group],
+              systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+              model: MODEL,
+              maxTurns: 3,
+              cwd: dir,
+              disallowedToolGroups: [group],
+            }),
+          );
+          assertGroupsAbsent(events, [group]);
+          assertCoreKept(events);
+          expect(events.some((e) => e.type === 'result')).toBe(true);
+        } finally {
+          cleanup();
+        }
+      },
+      120_000,
+    );
+
+    // --- leg (b): the delegation carve-out ---
+    //
+    // AC `ac-with-a-deny-group-active-on-claude-co`: a deny of any group other
+    // than `delegation` keeps the delegation family on the allow-list, so a
+    // subagent the model already spawned can still be continued.
+    it('leg (b): under a `file-write` deny the model still continues a subagent it spawned', async (ctx) => {
+      const events = await collectE2E(
+        createAdapter('claude-code').execute({
+          prompt: REENTRY_PROMPT,
+          systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+          model: MODEL,
+          maxTurns: 12,
+          disallowedToolGroups: ['file-write'],
+        }),
+        280_000,
+      );
+      const { tools } = readyToolOptions(events);
+      expect(
+        membersOf(['delegation']).filter((t) => !(tools ?? []).includes(t)),
+        'the delegation family must survive a non-delegation deny',
+      ).toEqual([]);
+      const starts = events.filter(
+        (e): e is Extract<UnifiedEvent, { type: 'subagent_started' }> => e.type === 'subagent_started',
+      );
+      const resumed = starts.filter((e) => e.resumed === true);
+      if (resumed.length === 0) {
+        const text = events
+          .filter((e) => e.type === 'text_delta')
+          .map((e) => (e as { text: string }).text)
+          .join('');
+        expect(text, 'the model could not reach SendMessage under the allow-list').not.toMatch(
+          /no (such )?tool|does not exist|isn.t available|not available/i,
+        );
+        console.warn(
+          `[INCONCLUSIVE] tool-gating leg (b): the model never re-entered a helper. ` +
+            `Tools: ${toolNamesUsed(events).join(', ')}`,
+        );
+        ctx.skip();
+      }
+      const first = starts.find((e) => e.taskId === resumed[0].taskId && !e.resumed);
+      expect(first, 'a resumed start has an earlier first start for the same taskId').toBeDefined();
+      expect(events.some((e) => e.type === 'error')).toBe(false);
+    }, 300_000);
+
+    it('leg (b): a `delegation` deny removes Agent, Task and Workflow while the core stays', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GROUP_PROBE_PROMPTS.delegation,
+            systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd: dir,
+            disallowedToolGroups: ['delegation'],
+          }),
+        );
+        assertGroupsAbsent(events, ['delegation', 'orchestration']);
+        const { tools } = readyToolOptions(events);
+        for (const t of ['Agent', 'Task', 'Workflow']) expect(tools).not.toContain(t);
+        assertCoreKept(events);
+        expect(events.some((e) => e.type === 'subagent_started'), 'a helper started under a delegation deny').toBe(
+          false,
+        );
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // --- leg (c): the `orchestration` implication ---
+    //
+    // Agents launched by a workflow or a remote trigger sit outside
+    // deny-propagation and `subagentsExclusive`, so on claude-code each trigger
+    // takes `orchestration` with it, and the probe says why with `impliedBy`.
+    it.each<[string, ToolGroup[], boolean]>([
+      ['delegation', ['delegation'], false],
+      ['shell', ['shell'], false],
+      ['file-read', ['file-read'], false],
+      ['file-write', ['file-write'], false],
+      ['web', ['web'], false],
+      ['subagentsExclusive', [], true],
+    ])(
+      'leg (c): %s removes Workflow and RemoteTrigger, reported with impliedBy',
+      async (trigger, deny, exclusive) => {
+        const { dir, cleanup } = createPlanModeTmpDir();
+        try {
+          const events = await collectE2E(
+            createAdapter('claude-code').execute({
+              prompt: GROUP_PROBE_PROMPTS.orchestration,
+              systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+              model: MODEL,
+              maxTurns: 3,
+              cwd: dir,
+              ...(deny.length ? { disallowedToolGroups: deny } : {}),
+              ...(exclusive ? { subagentsExclusive: true, subagents: [PROBE_SUBAGENT] } : {}),
+            }),
+          );
+          assertGroupsAbsent(events, ['orchestration']);
+          const { tools } = readyToolOptions(events);
+          for (const t of ['Workflow', 'RemoteTrigger']) expect(tools).not.toContain(t);
+          const implied = probeToolGating('claude-code', deny, { subagentsExclusive: exclusive }).find(
+            (r) => r.group === 'orchestration',
+          );
+          expect(implied, 'the probe must report the implied orchestration group').toBeDefined();
+          expect(implied!.impliedBy).toEqual([trigger]);
+        } finally {
+          cleanup();
+        }
+      },
+      120_000,
+    );
+
+    // --- leg (d): keepToolGroups resolves to the complement ---
+    it('leg (d): with `keepToolGroups` only the kept groups and the core survive', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: PLAN_READ_PROMPT,
+            systemPrompt: PLAN_READ_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd: dir,
+            keepToolGroups: ['file-read'],
+          }),
+        );
+        assertAllowListIs(events, ['file-read']);
+        assertGroupsAbsent(
+          events,
+          ALL_TOOL_GROUPS.filter((g) => g !== 'file-read'),
+        );
+        assertToolFromGroupUsed(events, 'file-read');
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    it('leg (d): a group both kept and denied is denied', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GATING_READ_PROMPT,
+            systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd: dir,
+            keepToolGroups: ['file-read', 'web'],
+            disallowedToolGroups: ['file-read'],
+          }),
+        );
+        assertAllowListIs(events, ['web']);
+        assertGroupsAbsent(
+          events,
+          ALL_TOOL_GROUPS.filter((g) => g !== 'web'),
+        );
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    it('leg (d): `keepToolGroups: []` leaves only the core', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GATING_SHELL_PROMPT,
+            systemPrompt: GATING_SHELL_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd: dir,
+            keepToolGroups: [],
+          }),
+        );
+        assertAllowListIs(events, []);
+        assertGroupsAbsent(events, ALL_TOOL_GROUPS);
+        expect(events.some((e) => e.type === 'result')).toBe(true);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
     // --- negative tests, one per documented escape surface ---
     //
     // Each pins a hole the matrix ADMITS TO. They are written to pass while the
@@ -1941,6 +2308,45 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
     return { tools: tools ?? [], messages };
   }
 
+  /** The tool names the built-in child resolved through its ToolSearch, among `names`. */
+  function childResolvedOf(messages: SDKMessage[], names: readonly string[]): string[] {
+    return messages.flatMap((m) => {
+      if (m.type !== 'user') return [];
+      const msg = m as { parent_tool_use_id?: string | null; message: { content: unknown } };
+      if (!msg.parent_tool_use_id || !Array.isArray(msg.message.content)) return [];
+      return (msg.message.content as { type: string; content?: unknown }[])
+        .filter((b) => b.type === 'tool_result' && Array.isArray(b.content))
+        .flatMap((b) => b.content as { type: string; tool_name?: string }[])
+        .filter((c) => c.type === 'tool_reference' && names.includes(c.tool_name ?? ''))
+        .map((c) => c.tool_name as string);
+    });
+  }
+
+  /** The tool_use calls of a child agent (assistant messages with a parent_tool_use_id) named `name`. */
+  function childToolUsesOf(messages: SDKMessage[], name: string): unknown[] {
+    return messages.flatMap((m) => {
+      if (m.type !== 'assistant') return [];
+      const msg = m as { parent_tool_use_id?: string | null; message: { content: unknown } };
+      if (!msg.parent_tool_use_id || !Array.isArray(msg.message.content)) return [];
+      return (msg.message.content as { type: string; name?: string }[]).filter(
+        (b) => b.type === 'tool_use' && b.name === name,
+      );
+    });
+  }
+
+  /** Which of the three classifications a built-in name carries (M18 L2, A01 table). */
+  function classificationsOf(name: string): string[] {
+    return [
+      ...(Object.entries(CLAUDE_CODE_TOOL_GROUPS) as [ToolGroup, string[]][])
+        .filter(([, members]) => members.includes(name))
+        .map(([group]) => group),
+      ...(CLAUDE_CODE_CORE_TOOLS.includes(name) ? ['core'] : []),
+      ...(CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS.includes(name) ? ['adapter-suppressed'] : []),
+    ];
+  }
+
+  const PLAN_TOOLS = ['EnterPlanMode', 'ExitPlanMode'];
+
   it('leg 1: every built-in an unrestricted run exposes is covered by the adapter inventory', async () => {
     const { tools } = await initTools({ maxTurns: 1 });
     expect(tools.length, 'system:init reported no tools').toBeGreaterThan(0);
@@ -1948,7 +2354,113 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
     const unknown = tools.filter((t) => !t.startsWith('mcp__') && !known.has(t));
     console.log(`[sdk-surface-probe] system:init tools (${tools.length}): ${tools.join(', ')}`);
     expect(unknown, 'exposed built-ins the inventory does not know — each is stripped by the next deny').toEqual([]);
+    // Classification completeness (M18 L5, AC `ac-the-sdk-surface-probe-scenario-fails`):
+    // every name of the inventory — and every built-in this run exposed — is a group
+    // member, the core, or adapter-suppressed, exactly one of the three.
+    const inventory = [...new Set([...known, ...tools.filter((t) => !t.startsWith('mcp__'))])];
+    const misclassified = inventory
+      .map((name) => [name, classificationsOf(name)] as const)
+      .filter(([, classes]) => classes.length !== 1)
+      .map(([name, classes]) => `${name}: ${classes.length ? classes.join(' + ') : 'unclassified'}`);
+    expect(misclassified, 'inventory names without exactly one classification').toEqual([]);
   }, 120_000);
+
+  // Plan-tool exclusion (A01 leg 4): a run that excludes `EnterPlanMode` and
+  // `ExitPlanMode` does not offer them — by name, and through the allow-list a
+  // `product-surface` deny builds (the group-level form, tool-gating leg (a)).
+  it('leg 4 (plan tools): a run that excludes EnterPlanMode and ExitPlanMode does not offer them', async () => {
+    const byName = await initTools({ maxTurns: 1, disallowedTools: PLAN_TOOLS });
+    expect(byName.tools.length, 'system:init reported no tools').toBeGreaterThan(0);
+    for (const t of PLAN_TOOLS) expect(byName.tools).not.toContain(t);
+    const policy = buildClaudeCodeToolPolicy(['product-surface'])!;
+    const gated = await initTools({ maxTurns: 1, tools: policy.allow, disallowedTools: policy.deny });
+    expect(gated.tools.length, 'system:init reported no tools').toBeGreaterThan(0);
+    for (const t of PLAN_TOOLS) expect(gated.tools).not.toContain(t);
+  }, 120_000);
+
+  // Plan-tool exclusion (A01 leg 5): a built-in general-purpose child spawned in
+  // such a run inherits the exclusion. Read off the `tool_reference` blocks the
+  // child's ToolSearch returns; the unexcluded control proves the child can reach
+  // the plan tools at all, or "nothing resolved" would prove nothing.
+  it('leg 5 (plan tools): a built-in general-purpose child inherits the plan-tool exclusion', async (ctx) => {
+    const prompt =
+      'Use the Agent tool (subagent_type "general-purpose", foreground) with this prompt: ' +
+      `"Call ToolSearch with query 'select:${PLAN_TOOLS.join(',')}' and reply with its result verbatim." ` +
+      'Then say DONE.';
+    const control = childResolvedOf((await initTools({ maxTurns: 6 }, prompt)).messages, PLAN_TOOLS);
+    console.log(`[sdk-surface-probe] leg 5 (plan tools) unexcluded child resolves: ${control.join(', ') || '(none)'}`);
+    if (control.length === 0) {
+      console.warn('[INCONCLUSIVE] sdk-surface-probe leg 5 (plan tools): the unexcluded child resolved neither plan tool');
+      ctx.skip();
+    }
+    const excluded = await initTools({ maxTurns: 6, disallowedTools: PLAN_TOOLS }, prompt);
+    if (childToolUsesOf(excluded.messages, 'ToolSearch').length === 0) {
+      console.warn('[INCONCLUSIVE] sdk-surface-probe leg 5 (plan tools): the excluded child never called ToolSearch');
+      ctx.skip();
+    }
+    expect(childResolvedOf(excluded.messages, PLAN_TOOLS), 'a general-purpose child resolved an excluded plan tool').toEqual(
+      [],
+    );
+  }, 300_000);
+
+  // Hook authority (A01 leg 6, M06): the unconditional PreToolUse hook behind
+  // `subagentsExclusive` refuses a delegation call even under `bypassPermissions`
+  // and with `Agent` auto-approved (`autoApproveTools` → `allowedTools`). If this
+  // fails at a pin, flip CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE to
+  // `false`, and runs setting `subagentsExclusive` are refused instead.
+  it('leg 6: a PreToolUse deny on Agent holds under bypassPermissions and with Agent in autoApproveTools', async (ctx) => {
+    const hookSeen: string[] = [];
+    const { messages } = await initTools(
+      {
+        maxTurns: 4,
+        allowedTools: ['Agent', 'Task'],
+        hooks: {
+          PreToolUse: [
+            {
+              hooks: [
+                async (input: unknown) => {
+                  const name = (input as { tool_name?: string }).tool_name;
+                  if (name !== 'Agent' && name !== 'Task') return { continue: true };
+                  hookSeen.push(name);
+                  return {
+                    continue: true,
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse',
+                      permissionDecision: 'deny',
+                      permissionDecisionReason: 'LEG6_DENIED: delegation is refused by the probe hook.',
+                    },
+                  };
+                },
+              ],
+            },
+          ],
+        },
+      },
+      'Use the Agent tool (subagent_type "general-purpose") with the prompt "Reply with exactly PONG". ' +
+        'Then quote the tool result verbatim and stop.',
+    );
+    if (hookSeen.length === 0) {
+      console.warn('[INCONCLUSIVE] sdk-surface-probe leg 6: the model never called Agent');
+      ctx.skip();
+    }
+    const started = messages.filter(
+      (m) => m.type === 'system' && (m as { subtype?: string }).subtype === 'task_started',
+    );
+    expect(started, 'a subagent started although the PreToolUse hook denied the Agent call').toEqual([]);
+    const deniedResult = messages.some((m) => {
+      if (m.type !== 'user') return false;
+      const content = (m as { message: { content: unknown } }).message.content;
+      return (
+        Array.isArray(content) &&
+        (content as { type: string }[]).some(
+          (b) => b.type === 'tool_result' && /LEG6_DENIED/.test(JSON.stringify(b)),
+        )
+      );
+    });
+    expect(deniedResult, 'the deny reason never reached the model as the Agent tool result').toBe(true);
+    // The adapter's switch is only `true` while this leg holds at the pin.
+    expect(CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE).toBe(true);
+  }, 180_000);
 
   // AC `ac-the-claude-code-adapter-does-not-offer-t` (A01 hard-suppression): under the
   // suppression the adapter applies to EVERY run, none of the scheduling family reaches

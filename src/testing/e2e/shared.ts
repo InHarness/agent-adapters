@@ -17,6 +17,8 @@ import type {
 import { createMcpServer, mcpTool } from '../../mcp.js';
 import { sumUsage } from '../../usage.js';
 import { collectEvents } from '../../utils.js';
+import { probeToolGating, MEMBERLESS_ESCAPE_SURFACE } from '../../tool-groups.js';
+import type { ToolGroup } from '../../tool-groups.js';
 
 // Re-exported so existing imports `from './shared.js'` keep working.
 import { assertNormalizedMessage, assertContentBlock } from '../normalization.js';
@@ -348,6 +350,33 @@ export function assertToolPolicyRefusal(events: UnifiedEvent[], expectUnenforcea
     expect((errors[0].error as unknown as { unenforceable: string[] }).unenforceable).toEqual(
       expectUnenforceable,
     );
+  }
+}
+
+/**
+ * Assert a deny of groups that have NO member on `architecture` at its pin was
+ * ACCEPTED (M18 L2): the run dispatched and finished without an error, and the
+ * probe reports each group `soft`, enforceable, with the canon memberless escape
+ * surface. Only a group with members but no primitive refuses.
+ */
+export function assertMemberlessAccepted(
+  events: UnifiedEvent[],
+  architecture: string,
+  groups: readonly ToolGroup[],
+): void {
+  const errors = events.filter((e): e is Extract<UnifiedEvent, { type: 'error' }> => e.type === 'error');
+  expect(
+    errors.map((e) => e.error.name),
+    'a memberless deny must not refuse the run',
+  ).toEqual([]);
+  expect(events.some((e) => e.type === 'adapter_ready'), 'the run must be dispatched').toBe(true);
+  expect(events.some((e) => e.type === 'result'), 'the run must finish with a result').toBe(true);
+  const reports = probeToolGating(architecture, groups).filter((r) => r.impliedBy === undefined);
+  expect(reports.map((r) => r.group)).toEqual([...groups]);
+  for (const report of reports) {
+    expect(report.enforceable, `${report.group} must be accepted`).toBe(true);
+    expect(report.strength, `${report.group} is reported soft`).toBe('soft');
+    expect(report.escapeSurfaces).toEqual([MEMBERLESS_ESCAPE_SURFACE]);
   }
 }
 

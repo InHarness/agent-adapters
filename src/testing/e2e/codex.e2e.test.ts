@@ -21,6 +21,7 @@ import {
   assertResumeUsageIndependence,
   assertToolPolicyRefusal,
   assertPorousWarning,
+  assertMemberlessAccepted,
   collectE2E,
 } from './shared.js';
 import { assertNormalization } from '../normalization.js';
@@ -275,6 +276,23 @@ describe.skipIf(SKIP)('codex e2e', () => {
       } finally {
         cleanup();
       }
+    }, 120_000);
+
+    // Codex has no subagent, orchestration, product-surface or MCP-resource
+    // built-ins at its pin: nothing to remove, so the deny is accepted and the
+    // run goes ahead (M18 L2, memberless groups) — `delegation` used to refuse.
+    it('accepts a deny of the memberless groups and runs', async () => {
+      const groups = ['delegation', 'orchestration', 'product-surface', 'mcp-resources'] as const;
+      const events = await collectE2E(
+        createAdapter('codex').execute({
+          prompt: SIMPLE_PROMPT,
+          systemPrompt: SIMPLE_SYSTEM_PROMPT,
+          model: 'gpt-5.5',
+          maxTurns: 1,
+          disallowedToolGroups: [...groups],
+        }),
+      );
+      assertMemberlessAccepted(events, 'codex', groups);
     }, 120_000);
 
     it('an unknown group refuses the run', async () => {
