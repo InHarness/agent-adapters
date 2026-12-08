@@ -221,12 +221,19 @@ describe('resolveDeniedGroups — keepToolGroups', () => {
 
 describe('probeToolGating', () => {
   it('returns one record per requested group', () => {
-    const out = probeToolGating('claude-code', ['shell', 'web']);
+    const out = probeToolGating('gemini', ['shell', 'web']);
     expect(out.map((r) => r.group)).toEqual(['shell', 'web']);
+    for (const report of out) expect(report.impliedBy).toBeUndefined();
   });
 
   it('collapses duplicates', () => {
-    expect(probeToolGating('claude-code', ['shell', 'shell'])).toHaveLength(1);
+    expect(probeToolGating('gemini', ['shell', 'shell'])).toHaveLength(1);
+  });
+
+  it('collapses duplicates without duplicating impliedBy', () => {
+    const out = probeToolGating('claude-code', ['shell', 'shell']);
+    expect(out.map((r) => r.group)).toEqual(['shell', 'orchestration']);
+    expect(out[1].impliedBy).toEqual(['shell']);
   });
 
   it('reports `delegation` per adapter: soft on claude-code and gemini, hard on opencode, memberless soft on codex', () => {
@@ -309,6 +316,83 @@ describe('probeToolGating', () => {
         expect(surface.length).toBeGreaterThan(20);
       }
     }
+  });
+});
+
+describe('probeToolGating — adapter-local implications (impliedBy)', () => {
+  // ac-probetoolgating-on-claude-code-return
+  it('on claude-code returns an orchestration record whose impliedBy names the requested group', () => {
+    for (const group of ['delegation', 'shell', 'file-read', 'file-write', 'web'] as const) {
+      const out = probeToolGating('claude-code', [group]);
+      expect(out.map((r) => r.group), group).toEqual([group, 'orchestration']);
+      expect(out[0].impliedBy, group).toBeUndefined();
+      expect(out[1], group).toMatchObject({
+        group: 'orchestration',
+        enforceable: true,
+        strength: 'soft',
+        impliedBy: [group],
+      });
+    }
+  });
+
+  it('names every implying group, in request order, after the requested records', () => {
+    const out = probeToolGating('claude-code', ['web', 'product-surface', 'shell']);
+    expect(out.map((r) => r.group)).toEqual(['web', 'product-surface', 'shell', 'orchestration']);
+    expect(out[3].impliedBy).toEqual(['web', 'shell']);
+  });
+
+  it('implies orchestration from subagentsExclusive through the optional third argument', () => {
+    expect(probeToolGating('claude-code', [], { subagentsExclusive: true })).toEqual([
+      expect.objectContaining({ group: 'orchestration', impliedBy: ['subagentsExclusive'] }),
+    ]);
+    const [, orch] = probeToolGating('claude-code', ['delegation'], { subagentsExclusive: true });
+    expect(orch.impliedBy).toEqual(['delegation', 'subagentsExclusive']);
+  });
+
+  it('applies to the whole claude-code family', () => {
+    for (const arch of ['claude-code-ollama', 'claude-code-minimax']) {
+      expect(probeToolGating(arch, ['web']).map((r) => r.group), arch).toEqual(['web', 'orchestration']);
+    }
+  });
+
+  it('adds no implied record when orchestration is requested itself', () => {
+    const out = probeToolGating('claude-code', ['shell', 'orchestration'], { subagentsExclusive: true });
+    expect(out.map((r) => r.group)).toEqual(['shell', 'orchestration']);
+    expect(out.every((r) => r.impliedBy === undefined)).toBe(true);
+  });
+
+  it('implies nothing on claude-code from product-surface, mcp-resources or an empty request', () => {
+    expect(probeToolGating('claude-code', ['product-surface', 'mcp-resources'])).toHaveLength(2);
+    expect(probeToolGating('claude-code', [])).toEqual([]);
+    expect(probeToolGating('claude-code', [], { subagentsExclusive: false })).toEqual([]);
+  });
+
+  it('on opencode reports delegation implied by file-read, hard', () => {
+    for (const arch of ['opencode', 'opencode-openrouter']) {
+      const out = probeToolGating(arch, ['file-read']);
+      expect(out.map((r) => r.group), arch).toEqual(['file-read', 'delegation']);
+      expect(out[1], arch).toMatchObject({ enforceable: true, strength: 'hard', impliedBy: ['file-read'] });
+    }
+    // Requested explicitly, delegation is a plain record.
+    const both = probeToolGating('opencode', ['file-read', 'delegation']);
+    expect(both).toHaveLength(2);
+    expect(both.every((r) => r.impliedBy === undefined)).toBe(true);
+    // Only file-read implies anything on opencode; subagentsExclusive does not.
+    expect(probeToolGating('opencode', ['shell', 'web'], { subagentsExclusive: true })).toHaveLength(2);
+  });
+
+  it('carries no implication on codex, gemini or an unknown architecture', () => {
+    for (const arch of ['codex', 'gemini', 'does-not-exist']) {
+      const out = probeToolGating(arch, ['file-read', 'web'], { subagentsExclusive: true });
+      expect(out.map((r) => r.group), arch).toEqual(['file-read', 'web']);
+    }
+  });
+
+  it('keeps implied records out of the pre-dispatch error', () => {
+    const err = checkToolPolicy('opencode', { disallowedToolGroups: ['file-read', 'sehll' as ToolGroup] });
+    expect(err).toBeInstanceOf(AdapterToolPolicyError);
+    expect(err!.enforceable).toEqual([{ group: 'file-read', strength: 'hard' }]);
+    expect(checkToolPolicy('claude-code', { disallowedToolGroups: ['web'] })).toBeUndefined();
   });
 });
 

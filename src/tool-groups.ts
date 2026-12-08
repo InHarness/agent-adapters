@@ -41,6 +41,10 @@
 
 import type { RuntimeExecuteParams } from './types.js';
 import { AdapterToolPolicyError } from './types.js';
+// Circular on purpose and safe: opencode.ts uses this module only inside
+// functions, and this module calls `opencodeEffectiveDeniedGroups` only at probe
+// time — neither touches the other at module-evaluation time.
+import { opencodeEffectiveDeniedGroups } from './adapters/opencode.js';
 
 /**
  * A class of built-in tool capability. The meanings are normative: an adapter
@@ -153,6 +157,24 @@ export interface ToolGatingReport {
    * is NEVER reported `hard` — the probe reports `soft` and names the surface.
    */
   escapeSurfaces: string[];
+  /**
+   * Set only on a record that exists because of an ADAPTER-LOCAL implication
+   * (M18 L2) rather than because the group was requested: names the requesting
+   * group(s) or field (`'subagentsExclusive'`) that imply it. Absent on every
+   * requested group. Carried on claude-code (`orchestration` follows the
+   * capability denies, `delegation` and `subagentsExclusive`) and opencode
+   * (`file-read` implies `delegation`).
+   */
+  impliedBy?: string[];
+}
+
+/** Optional run context for {@link probeToolGating}. */
+export interface ProbeToolGatingOptions {
+  /**
+   * M06 definitions-only delegation. On claude-code it implies an
+   * `orchestration` deny; it implies nothing on any other adapter.
+   */
+  subagentsExclusive?: boolean;
 }
 
 /** The per-adapter matrix backing both the probe and the pre-dispatch refusal,
@@ -323,6 +345,52 @@ function matrixFor(architecture: string): GroupMatrix {
   }
 }
 
+/** Groups whose deny implies `orchestration` on claude-code (M18 L2, A01). */
+const CLAUDE_CODE_ORCHESTRATION_TRIGGERS: readonly ToolGroup[] = [
+  'delegation',
+  'shell',
+  'file-read',
+  'file-write',
+  'web',
+];
+
+/**
+ * The adapter-local implication hook: the groups an adapter denies IN ADDITION
+ * to the requested ones, each with what implies it. Per-architecture on
+ * purpose — M18 forbids making either implication universal.
+ *
+ * - claude-code family: `orchestration` is implied by a deny of any of
+ *   `delegation`, `shell`, `file-read`, `file-write`, `web`, or by
+ *   `subagentsExclusive` — agents launched by orchestration sit outside
+ *   deny-propagation and the exclusivity check, so they would launder the deny.
+ * - opencode family: `delegation` is implied by `file-read`, through the same
+ *   `opencodeEffectiveDeniedGroups` the adapter builds its permission map from,
+ *   so the probe and the enforced buckets cannot disagree.
+ */
+function impliedGroups(
+  architecture: string,
+  requested: readonly ToolGroup[],
+  options: ProbeToolGatingOptions,
+): Array<{ group: ToolGroup; impliedBy: string[] }> {
+  switch (architecture) {
+    case 'claude-code':
+    case 'claude-code-ollama':
+    case 'claude-code-minimax': {
+      if (requested.includes('orchestration')) return [];
+      const impliedBy: string[] = requested.filter((g) => CLAUDE_CODE_ORCHESTRATION_TRIGGERS.includes(g));
+      if (options.subagentsExclusive) impliedBy.push('subagentsExclusive');
+      return impliedBy.length > 0 ? [{ group: 'orchestration', impliedBy }] : [];
+    }
+    case 'opencode':
+    case 'opencode-openrouter':
+      return opencodeEffectiveDeniedGroups(requested)
+        .filter((g) => !requested.includes(g))
+        .map((group) => ({ group, impliedBy: ['file-read'] }));
+    default:
+      return [];
+  }
+}
+
 function isToolGroup(value: unknown): value is ToolGroup {
   return typeof value === 'string' && (ALL_TOOL_GROUPS as readonly string[]).includes(value);
 }
@@ -405,26 +473,30 @@ export function resolveDeniedGroups(
  * learn from a post-hoc warning.
  *
  * Returns one record per requested group, in the order given (duplicates are
- * collapsed). Unknown group strings are not reported here; they are a refusal,
- * surfaced through {@link checkToolPolicy}.
+ * collapsed), followed by one record per group an adapter-local implication
+ * adds, each carrying `impliedBy`. Unknown group strings are not reported here;
+ * they are a refusal, surfaced through {@link checkToolPolicy}.
+ *
+ * The optional third argument carries run context an implication keys on
+ * (`subagentsExclusive`); the two-argument form is unchanged in meaning.
  */
 export function probeToolGating(
   architecture: string,
   requestedGroups: readonly ToolGroup[],
+  options: ProbeToolGatingOptions = {},
 ): ToolGatingReport[] {
   const matrix = matrixFor(architecture);
-  const seen = new Set<ToolGroup>();
-  const out: ToolGatingReport[] = [];
+  const requested: ToolGroup[] = [];
   for (const group of requestedGroups) {
-    if (!isToolGroup(group) || seen.has(group)) continue;
-    seen.add(group);
+    if (isToolGroup(group) && !requested.includes(group)) requested.push(group);
+  }
+  const record = (group: ToolGroup): ToolGatingReport => {
     const { strength, escapeSurfaces } = matrix[group];
-    out.push({
-      group,
-      enforceable: strength !== 'none',
-      strength,
-      escapeSurfaces: [...escapeSurfaces],
-    });
+    return { group, enforceable: strength !== 'none', strength, escapeSurfaces: [...escapeSurfaces] };
+  };
+  const out = requested.map(record);
+  for (const { group, impliedBy } of impliedGroups(architecture, requested, options)) {
+    out.push({ ...record(group), impliedBy: [...impliedBy] });
   }
   return out;
 }
@@ -452,7 +524,9 @@ export function checkToolPolicy(
   const { groups, unknown, requested } = resolveDeniedGroups(params);
   if (!requested) return undefined;
 
-  const reports = probeToolGating(architecture, groups);
+  // Implied records are always enforceable where they arise, so the decision
+  // rests on the requested groups alone and the error reports only those.
+  const reports = probeToolGating(architecture, groups).filter((r) => r.impliedBy === undefined);
   const unenforceable = reports.filter((r) => !r.enforceable).map((r) => r.group);
   if (unenforceable.length === 0 && unknown.length === 0) return undefined;
 
