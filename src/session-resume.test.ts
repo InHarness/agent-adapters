@@ -5,6 +5,7 @@ import {
   findResumeViolations,
 } from './session-resume.js';
 import { getArchitectureOptions } from './options.js';
+import { ALL_TOOL_GROUPS } from './tool-groups.js';
 
 describe('getSessionResumeConstraints', () => {
   it('always includes model as immutable', () => {
@@ -52,7 +53,18 @@ describe('getSessionResumeConstraints', () => {
       { path: 'allowedPaths', reason: expect.any(String) },
       { path: 'disallowedPaths', reason: expect.any(String) },
       { path: 'disallowedToolGroups', reason: expect.any(String) },
+      { path: 'keepToolGroups', reason: expect.any(String) },
+      { path: 'subagentsExclusive', reason: expect.any(String) },
+      { path: 'subagents', reason: expect.any(String) },
     ]);
+  });
+
+  it('marks keepToolGroups, subagentsExclusive and subagents immutable on every architecture', () => {
+    for (const arch of ['claude-code', 'codex', 'gemini', 'opencode']) {
+      for (const path of ['keepToolGroups', 'subagentsExclusive', 'subagents']) {
+        expect(isSessionFieldMutable(arch, path), `${arch} ${path}`).toBe(false);
+      }
+    }
   });
 });
 
@@ -211,5 +223,137 @@ describe('findResumeViolations — tool gating (M18)', () => {
   it('does not flag a session that never gated tools at all', () => {
     const violations = findResumeViolations('claude-code', {}, {});
     expect(violations.map((v) => v.path)).not.toContain('disallowedToolGroups');
+  });
+});
+
+// keepToolGroups is compared AS GIVEN, with presence part of the value: adding,
+// removing or omitting it is a violation even when the deny set is the same.
+describe('findResumeViolations — keepToolGroups (M18)', () => {
+  const allButShell = ALL_TOOL_GROUPS.filter((g) => g !== 'shell');
+
+  it('flags a changed keepToolGroups', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { keepToolGroups: ['file-read', 'web'] },
+      { keepToolGroups: ['file-read', 'web', 'shell'] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['disallowedToolGroups', 'keepToolGroups']);
+    expect(violations.find((v) => v.path === 'keepToolGroups')?.reason).toMatch(/keepToolGroups/);
+  });
+
+  it('does not flag a reordered or duplicated keep-list', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { keepToolGroups: ['web', 'file-read'] },
+      { keepToolGroups: ['file-read', 'web', 'web'] },
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it('flags adding keepToolGroups on resume even when the deny set is the same', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { disallowedToolGroups: ['shell'] },
+      { disallowedToolGroups: ['shell'], keepToolGroups: allButShell },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['keepToolGroups']);
+  });
+
+  it('flags omitting keepToolGroups on resume even when the deny set is the same', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { keepToolGroups: allButShell },
+      { disallowedToolGroups: ['shell'] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['keepToolGroups']);
+  });
+
+  it('flags keepToolGroups: [] against an absent keep-list', () => {
+    const violations = findResumeViolations('claude-code', {}, { keepToolGroups: [] });
+    expect(violations.map((v) => v.path)).toContain('keepToolGroups');
+  });
+
+  it('flags a changed deny alongside an unchanged keep-list', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { keepToolGroups: ['web', 'shell'] },
+      { keepToolGroups: ['web', 'shell'], disallowedToolGroups: ['web'] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['disallowedToolGroups']);
+  });
+
+  it('never compares implied groups: the compared deny set carries no orchestration implied by web', () => {
+    // On claude-code `web` implies `orchestration`; were implied groups part of
+    // the compared value, restating the implication explicitly would look equal.
+    const violations = findResumeViolations(
+      'claude-code',
+      { disallowedToolGroups: ['web'] },
+      { disallowedToolGroups: ['web', 'orchestration'] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['disallowedToolGroups']);
+  });
+});
+
+// subagentsExclusive is immutable; while it is true, so is the set of
+// definition names — compared by name only, bodies may change.
+describe('findResumeViolations — subagentsExclusive (M06)', () => {
+  const def = (name: string, prompt = 'do it') => ({ name, description: name, prompt });
+
+  it('flags a change to subagentsExclusive', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { subagentsExclusive: true, subagents: [def('a')] },
+      { subagentsExclusive: false, subagents: [def('a')] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['subagentsExclusive']);
+    expect(violations[0].reason).toMatch(/subagentsExclusive/);
+  });
+
+  it('flags a definition name that appears while subagentsExclusive is true', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { subagentsExclusive: true, subagents: [{ name: 'a' }] },
+      { subagentsExclusive: true, subagents: [{ name: 'a' }, { name: 'b' }] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['subagents']);
+  });
+
+  it('flags a definition name that vanishes while subagentsExclusive is true', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { subagentsExclusive: true, subagents: [{ name: 'a' }, { name: 'b' }] },
+      { subagentsExclusive: true, subagents: [{ name: 'b' }] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['subagents']);
+  });
+
+  it('compares names only and ignores order: a changed body is not a violation', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { subagentsExclusive: true, subagents: [def('a', 'old'), def('b')] },
+      { subagentsExclusive: true, subagents: [def('b'), def('a', 'new')] },
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it('does not compare definition names while subagentsExclusive is off', () => {
+    const violations = findResumeViolations(
+      'claude-code',
+      { subagents: [{ name: 'a' }] },
+      { subagents: [{ name: 'b' }] },
+    );
+    expect(violations).toEqual([]);
+  });
+
+  it('flags turning subagentsExclusive off and the implied orchestration deny is not compared', () => {
+    // On claude-code the flag implies an `orchestration` deny. That implication
+    // is derived per run: the effective deny-groups stay unconstrained here, so
+    // only the flag itself is reported.
+    const violations = findResumeViolations(
+      'claude-code',
+      { subagentsExclusive: true, subagents: [{ name: 'a' }] },
+      { subagentsExclusive: false, subagents: [{ name: 'a' }] },
+    );
+    expect(violations.map((v) => v.path)).toEqual(['subagentsExclusive']);
   });
 });

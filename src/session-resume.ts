@@ -20,18 +20,23 @@
 // Source of truth is the per-architecture `ArchOption` schema in `options.ts`
 // (`resumeImmutable` flag). A few top-level `RuntimeExecuteParams` fields are not
 // arch options but are always session-immutable, handled here directly: `model`
-// (thinking-block binding) and the path-scope fields `allowedPaths`/`disallowedPaths`
-// (a sandbox must not be re-scoped mid-session).
+// (thinking-block binding), the path-scope fields `allowedPaths`/`disallowedPaths`
+// (a sandbox must not be re-scoped mid-session), the tool-gating fields
+// `disallowedToolGroups`/`keepToolGroups` (M18) and the definitions-only
+// delegation switch `subagentsExclusive` with, while it is `true`, the set of
+// `subagents` definition names (M06).
 
 import { getArchitectureOptions } from './options.js';
 import { resolveDeniedGroups } from './tool-groups.js';
 import type { ToolGroup } from './tool-groups.js';
+import type { SubagentDefinition } from './types.js';
 
 /** A field that must not change across turns of a resumed session. */
 export interface ResumeFieldConstraint {
   /**
-   * Dotted path of the field within {@link RuntimeExecuteParams}:
-   * `'model'` or `'architectureConfig.<key>'`.
+   * Dotted path of the field within {@link RuntimeExecuteParams}: a top-level
+   * field name (`'model'`, `'allowedPaths'`, `'keepToolGroups'`, `'subagents'`, …)
+   * or `'architectureConfig.<key>'`.
    */
   path: string;
   /** Human-readable reason — suitable for UI tooltips / disabled-field hints / logs. */
@@ -54,6 +59,23 @@ export interface ResumeConfigSnapshot {
    * violation with no special case.
    */
   planMode?: boolean;
+  /**
+   * The allow-shaped tool-gating input (M18) — frozen for a session's lifetime
+   * and compared AS GIVEN, not after desugaring into deny-groups. Unlike every
+   * other field, presence matters: adding, removing or omitting it on resume is
+   * a violation even when the resulting deny set would be the same. See
+   * {@link findResumeViolations}.
+   */
+  keepToolGroups?: ToolGroup[];
+  /** Definitions-only delegation (M06) — frozen for a session's lifetime. */
+  subagentsExclusive?: boolean;
+  /**
+   * Subagent definitions; only their `name`s are read. While
+   * {@link subagentsExclusive} is `true` the set of names is frozen — a
+   * definition's body may change, its name may not appear or vanish. Passing the
+   * full {@link SubagentDefinition}s from `RuntimeExecuteParams` works as is.
+   */
+  subagents?: ReadonlyArray<Pick<SubagentDefinition, 'name'>>;
 }
 
 // Path-scope fields are top-level (not arch options) and immutable on resume for
@@ -78,9 +100,33 @@ const PATH_SCOPE_CONSTRAINTS: ResumeFieldConstraint[] = [
 const TOOL_GATING_IMMUTABLE_REASON =
   'Built-in tool gating is fixed for a session’s lifetime; a capability gate must not shrink or grow mid-session. Start a new session to change it. (Flipping `planMode` changes this set, because plan mode is a preset over it.)';
 
+// `keepToolGroups` is compared as given (see valueAtPath), so its reason says
+// so: an equal resulting deny set does not excuse a changed keep-list.
+const KEEP_TOOL_GROUPS_IMMUTABLE_REASON =
+  'The kept tool groups are fixed for a session’s lifetime and compared as given; adding, removing or changing `keepToolGroups` on resume is refused even when the resulting deny set would be the same. Start a new session to change it.';
+
 const TOOL_GATING_CONSTRAINTS: ResumeFieldConstraint[] = [
   { path: 'disallowedToolGroups', reason: TOOL_GATING_IMMUTABLE_REASON },
+  { path: 'keepToolGroups', reason: KEEP_TOOL_GROUPS_IMMUTABLE_REASON },
 ];
+
+// Definitions-only delegation (M06) is a capability gate too: switching it off
+// mid-session would let built-in helper types spawn again, and while it is on,
+// a definition name that appears or vanishes changes what may be spawned.
+const SUBAGENTS_EXCLUSIVE_IMMUTABLE_REASON =
+  'Definitions-only delegation (`subagentsExclusive`) is fixed for a session’s lifetime; a capability gate must not shrink or grow mid-session. Start a new session to change it.';
+const SUBAGENT_NAMES_IMMUTABLE_REASON =
+  'While `subagentsExclusive` is on, the set of subagent definition names is fixed for a session’s lifetime; a definition’s body may change, but a name may not appear or vanish. Start a new session to change it.';
+
+const SUBAGENTS_CONSTRAINTS: ResumeFieldConstraint[] = [
+  { path: 'subagentsExclusive', reason: SUBAGENTS_EXCLUSIVE_IMMUTABLE_REASON },
+  { path: 'subagents', reason: SUBAGENT_NAMES_IMMUTABLE_REASON },
+];
+
+// Paths whose PRESENCE is part of the compared value: a field given on one side
+// and absent on the other is a violation, instead of the usual "absent = not
+// being changed".
+const PRESENCE_COMPARED_PATHS: ReadonlySet<string> = new Set(['keepToolGroups']);
 
 const MODEL_IMMUTABLE_REASON: Record<string, string> = {
   'claude-code':
@@ -118,7 +164,7 @@ export function getSessionResumeConstraints(architecture: string): ResumeFieldCo
         `"${o.label}" is fixed once a session has started; changing it requires a new session.`,
     }));
   return [modelConstraint(architecture), ...PATH_SCOPE_CONSTRAINTS,
-    ...TOOL_GATING_CONSTRAINTS, ...immutableOptions];
+    ...TOOL_GATING_CONSTRAINTS, ...SUBAGENTS_CONSTRAINTS, ...immutableOptions];
 }
 
 /**
@@ -145,10 +191,33 @@ function valueAtPath(path: string, snapshot: ResumeConfigSnapshot): unknown {
     // back silently, which is exactly the failure this constraint exists to
     // prevent. A snapshot that mentions neither field stays unconstrained, so a
     // session that never gated tools is unaffected.
-    if (snapshot.disallowedToolGroups === undefined && snapshot.planMode === undefined) {
+    //
+    // `keepToolGroups` desugars into this set as well, so giving it counts as
+    // saying something. Groups an adapter denies by IMPLICATION (M18 L2, e.g.
+    // `orchestration` on claude-code) are not part of the resolved set: they are
+    // derived afresh on every run from the compared fields and never compared.
+    if (
+      snapshot.disallowedToolGroups === undefined &&
+      snapshot.planMode === undefined &&
+      snapshot.keepToolGroups === undefined
+    ) {
       return undefined;
     }
     return resolveDeniedGroups(snapshot).groups;
+  }
+  if (path === 'keepToolGroups') {
+    // Compared AS GIVEN — the deduplicated set the consumer wrote, order
+    // insignificant — never after desugaring into deny-groups.
+    if (snapshot.keepToolGroups === undefined) return undefined;
+    return [...new Set<string>(snapshot.keepToolGroups)].sort();
+  }
+  if (path === 'subagentsExclusive') return snapshot.subagentsExclusive;
+  if (path === 'subagents') {
+    // Only frozen while definitions-only delegation is on; compared by name
+    // only, as a sorted set. An absent list under `subagentsExclusive: true`
+    // reads as no names (the run itself would be refused pre-dispatch).
+    if (snapshot.subagentsExclusive !== true) return undefined;
+    return [...new Set((snapshot.subagents ?? []).map((s) => s.name))].sort();
   }
   if (path.startsWith('architectureConfig.')) {
     return snapshot.architectureConfig?.[path.slice('architectureConfig.'.length)];
@@ -179,6 +248,16 @@ function valuesEqual(a: unknown, b: unknown): boolean {
  * Semantics: a field is only flagged when it is present on BOTH sides and the
  * values differ. A field absent on either side is treated as "not being changed"
  * (no violation), so partial configs don't produce false positives.
+ *
+ * Exception — `keepToolGroups`: it is compared as given (the deduplicated set,
+ * order insignificant), and its PRESENCE is part of the value. Given on one side
+ * and absent on the other is a violation, even when the resulting deny set
+ * would be the same, e.g. `{ disallowedToolGroups: ['shell'] }` resumed as
+ * `{ keepToolGroups: <every group but shell> }`.
+ *
+ * `subagentsExclusive` is compared like any other field; while it is `true` on
+ * both sides, the sorted set of `subagents` definition names is compared too.
+ * Groups an adapter denies by implication are never compared.
  */
 export function findResumeViolations(
   architecture: string,
@@ -189,7 +268,11 @@ export function findResumeViolations(
   for (const constraint of getSessionResumeConstraints(architecture)) {
     const a = valueAtPath(constraint.path, original);
     const b = valueAtPath(constraint.path, next);
-    if (a !== undefined && b !== undefined && !valuesEqual(a, b)) {
+    const changed = PRESENCE_COMPARED_PATHS.has(constraint.path)
+      ? (a === undefined) !== (b === undefined) ||
+        (a !== undefined && b !== undefined && !valuesEqual(a, b))
+      : a !== undefined && b !== undefined && !valuesEqual(a, b);
+    if (changed) {
       violations.push(constraint);
     }
   }
