@@ -3,6 +3,21 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.11.0] — 2026-12-08
+
+> **No runtime change.** The built `dist/` is byte-identical to 0.10.0. This release ships documentation and tests for the 0.10.0 behaviour. There is nothing to migrate.
+
+### Added
+
+- **README: "Path scoping — `allowedPaths` / `disallowedPaths`".** Covers precedence (`disallowedPaths` > `allowedPaths` > `cwd`), how to read the enforcement strength (`probePathScope()`, `adapter_ready`), and the boundary: path-scope bounds the built-in file tools, not the servers passed in `mcpServers`. To keep files out of a server's reach, do not pass the server.
+- **Tests for the 0.10.0 soft-scope MCP rules on claude-code:** the `disallowedPaths` deny rules stay unchanged next to the `mcp__<name>__*` allow rules; the hard OS gate keeps `bypassPermissions` and writes no MCP rule; a file-read + file-write deny keeps the MCP rule and denies only through `tools` / `disallowedTools`; a subagent under soft scope inherits the session's `mcp__<name>__*` rules.
+
+### Changed
+
+- The source now lives in a monorepo, and `InHarness/agent-adapters` is its public mirror. The repository also carries the claude4spec workspace config (`.claude4spec/`) for this codebase. None of it is in the npm package.
+
+[0.11.0]: https://github.com/InHarness/agent-adapters/compare/v0.10.0...v0.11.0
+
 ## [0.10.0] — 2026-10-20
 
 > **0.9.14 was bumped in the source tree but never published** (npm `latest` is 0.9.13). If you are upgrading from 0.9.13, read the 0.9.14 section below as well.
