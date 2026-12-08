@@ -201,6 +201,61 @@ describe('claude-code path scoping', () => {
       expect(capturedOptions?.settings).toEqual({ crossSessionInbound: 'refuse' });
     });
 
+    it('leaves the disallowedPaths deny rules unchanged and keeps the cross-session pin merged in', async () => {
+      const ClaudeCodeAdapter = await importAdapter();
+      await collectEvents(
+        new ClaudeCodeAdapter().execute(
+          createTestParams({
+            cwd: '/work',
+            allowedPaths: ['/work/a'],
+            disallowedPaths: ['/work/a/secret'],
+            mcpServers: { a: stdio('a') },
+          }),
+        ),
+      );
+      const settings = capturedOptions?.settings as
+        | { permissions?: { allow?: string[]; deny?: string[] }; crossSessionInbound?: string }
+        | undefined;
+      expect(settings?.crossSessionInbound).toBe('refuse');
+      expect(settings?.permissions?.allow).toEqual([
+        'Read(/work/**)',
+        'Edit(/work/**)',
+        'Write(/work/**)',
+        'Read(/work/a/**)',
+        'Edit(/work/a/**)',
+        'Write(/work/a/**)',
+        'mcp__a__*',
+      ]);
+      expect(settings?.permissions?.deny).toEqual([
+        'Read(/work/a/secret/**)',
+        'Edit(/work/a/secret/**)',
+        'Write(/work/a/secret/**)',
+      ]);
+      // Never the bare server name — the CLI splits on `__`.
+      expect(settings?.permissions?.allow).not.toContain('mcp__a');
+    });
+
+    it('under the hard OS gate: keeps bypassPermissions and writes no MCP permission rule', async () => {
+      const ClaudeCodeAdapter = await importAdapter();
+      await collectEvents(
+        new ClaudeCodeAdapter().execute(
+          createTestParams({
+            allowedPaths: ['/work/a'],
+            mcpServers: { a: stdio('a') },
+            architectureConfig: { claude_sandbox: { enabled: true } },
+          }),
+        ),
+      );
+      if (detectOsSandbox()) {
+        expect(capturedOptions?.permissionMode).toBe('bypassPermissions');
+        expect(capturedOptions?.settings).toEqual({ crossSessionInbound: 'refuse' });
+      } else {
+        // No OS sandbox on this host → degraded to soft: the MCP rule is there.
+        expect(capturedOptions?.permissionMode).toBe('dontAsk');
+        expect(allowRules()).toContain('mcp__a__*');
+      }
+    });
+
     it('an M18 file-read deny drops the Read rule but keeps the MCP rules', async () => {
       const ClaudeCodeAdapter = await importAdapter();
       await collectEvents(

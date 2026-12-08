@@ -229,18 +229,22 @@
             {
               "id": "u2-p1",
               "scope": "claudeCodeMcpServerIdentifier / claudeCodeMcpAllowRule helpers and the soft-scope allow/deny block with permissionMode and the crossSessionInbound merge.",
-              "status": "pending"
+              "status": "done"
             },
             {
               "id": "u2-p2",
               "scope": "Unit tests in claude-code.path-scope.test.ts: normalized per-server rules, no mcp__*, no MCP rule outside path-scope (settings == { crossSessionInbound: 'refuse' }), hard gate unchanged.",
-              "status": "pending"
+              "status": "done"
             }
           ],
-          "status": "pending",
-          "round": 0,
-          "baseSha": null,
-          "result": null,
+          "status": "committed",
+          "round": 1,
+          "baseSha": "5b47af40a9d6baa3b470ec1601ff65e11415c0cb",
+          "result": {
+            "status": "finished",
+            "summary": "Zweryfikowano kod u2-p1 (claudeCodeMcpAllowRule, blok soft-scope, permissionMode, merge crossSessionInbound) — zgodny z celem, bez zmian. Testy describe('consumer MCP servers under soft path-scope') już pokrywały znormalizowane reguły, brak mcp__*, brak reguły poza path-scope; dodano testy: deny dla disallowedPaths niezmienione + pin crossSessionInbound obok permissions + brak gołego mcp__a, oraz hard gate (bypassPermissions, settings == { crossSessionInbound: 'refuse' }; przy braku sandboxa degradacja do soft). Typecheck zielony; testów vitest nie da się uruchomić (brak komendy).",
+            "deviations": []
+          },
           "findings": []
         }
       ]
