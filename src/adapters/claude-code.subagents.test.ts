@@ -12,8 +12,10 @@ import { createTestParams } from '../testing/helpers.js';
 import { architectureCapabilities } from '../capabilities.js';
 import { validateSubagents } from '../subagents.js';
 import { resolveModel } from '../models.js';
+import { CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE } from '../tool-groups.js';
 import { buildClaudeCodeToolPolicy, CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS } from './claude-code.js';
-import type { SubagentDefinition } from '../types.js';
+import { AdapterToolPolicyError } from '../types.js';
+import type { SubagentDefinition, UnifiedEvent } from '../types.js';
 
 // What the most recent fake `query()` call received as its `options`.
 let capturedOptions: Record<string, unknown> | null = null;
@@ -34,15 +36,24 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
     ...actual,
     query: ({ options }: { options: Record<string, unknown> }) => {
       capturedOptions = options;
+      const script = scriptedRun;
       return (async function* () {
+        if (script) yield* script(options);
         yield successResult();
       })();
     },
   };
 });
 
+/**
+ * Messages the fake `query()` yields before its closing `result`, given the
+ * options it was called with — lets a test play the SDK's part of a turn.
+ */
+let scriptedRun: ((options: Record<string, unknown>) => AsyncGenerator<SDKMessage>) | null = null;
+
 beforeEach(() => {
   capturedOptions = null;
+  scriptedRun = null;
 });
 
 async function importAdapter() {
@@ -285,6 +296,203 @@ describe('claude-code subagent definitions', () => {
     const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
     expect(agents.skilled.skills).toEqual(['never-delivered']);
     expect(events.filter((e) => e.type === 'error')).toEqual([]);
+  });
+});
+
+// --- subagentsExclusive (M06 definitions-only delegation, A01 Tool gating) ---
+
+type Hook = (input: unknown) => Promise<{
+  continue?: boolean;
+  hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string };
+}>;
+
+/** The unconditional PreToolUse hook — the one entry with no `matcher`. */
+function unconditionalHook(options: Record<string, unknown> | null): Hook {
+  const entries = (options?.hooks as { PreToolUse?: { matcher?: string; hooks: Hook[] }[] })?.PreToolUse ?? [];
+  const gate = entries.find((e) => e.matcher === undefined);
+  expect(gate, 'the unconditional PreToolUse hook is installed on every run').toBeDefined();
+  return gate!.hooks[0];
+}
+
+const callTool = (hook: Hook, tool_name: string, tool_input: Record<string, unknown>) =>
+  hook({ hook_event_name: 'PreToolUse', tool_name, tool_input });
+
+const decisionOf = async (hook: Hook, tool_name: string, tool_input: Record<string, unknown>) =>
+  (await callTool(hook, tool_name, tool_input)).hookSpecificOutput?.permissionDecision;
+
+const exclusiveDefs: SubagentDefinition[] = [
+  { name: 'explorer', description: 'd', prompt: 'p' },
+  { name: 'reviewer', description: 'd', prompt: 'p' },
+];
+
+describe('claude-code — subagentsExclusive rides the unconditional PreToolUse hook', () => {
+  async function runExclusive(extra: Record<string, unknown> = {}) {
+    const ClaudeCodeAdapter = await importAdapter();
+    const events = await collectEvents(
+      new ClaudeCodeAdapter().execute(
+        createTestParams({ model: 'sonnet-4.6', subagents: exclusiveDefs, subagentsExclusive: true, ...extra }),
+      ),
+    );
+    return { events, hook: unconditionalHook(capturedOptions) };
+  }
+
+  it('allows an Agent/Task call whose subagent_type names a definition exactly', async () => {
+    const { events, hook } = await runExclusive();
+    expect(events.filter((e) => e.type === 'error')).toEqual([]);
+    expect(await callTool(hook, 'Agent', { subagent_type: 'explorer', prompt: 'go' })).toEqual({ continue: true });
+    expect(await callTool(hook, 'Task', { subagent_type: 'reviewer', prompt: 'go' })).toEqual({ continue: true });
+  });
+
+  it('refuses a built-in type, an omitted type and a case mismatch — on both spellings', async () => {
+    const { hook } = await runExclusive();
+    for (const tool of ['Agent', 'Task']) {
+      for (const input of [
+        { subagent_type: 'general-purpose', prompt: 'go' },
+        { subagent_type: 'Explore', prompt: 'go' },
+        { prompt: 'go' },
+        { subagent_type: 'Explorer', prompt: 'go' },
+        { subagent_type: ' explorer', prompt: 'go' },
+      ]) {
+        const res = await callTool(hook, tool, input);
+        expect(res.hookSpecificOutput?.permissionDecision, `${tool} ${JSON.stringify(input)}`).toBe('deny');
+        expect(res.hookSpecificOutput?.permissionDecisionReason).toMatch(/subagentsExclusive/);
+        expect(res.hookSpecificOutput?.permissionDecisionReason).toContain('"explorer"');
+      }
+    }
+  });
+
+  it('holds under bypassPermissions and with Agent in autoApproveTools', async () => {
+    const { hook } = await runExclusive({ autoApproveTools: ['Agent', 'Task'] });
+    expect(capturedOptions?.permissionMode).toBe('bypassPermissions');
+    expect(capturedOptions?.allowedTools).toEqual(expect.arrayContaining(['Agent']));
+    expect(await decisionOf(hook, 'Agent', { subagent_type: 'general-purpose', prompt: 'go' })).toBe('deny');
+    expect(await decisionOf(hook, 'Agent', { subagent_type: 'explorer', prompt: 'go' })).toBeUndefined();
+  });
+
+  it('keeps SendMessage to a helper this run started, and a refused spawn registers no name', async () => {
+    const { hook } = await runExclusive();
+    await callTool(hook, 'Agent', { subagent_type: 'explorer', name: 'scout', prompt: 'go' });
+    expect(await decisionOf(hook, 'Agent', { subagent_type: 'general-purpose', name: 'rogue', prompt: 'go' })).toBe(
+      'deny',
+    );
+    expect(await decisionOf(hook, 'SendMessage', { to: 'scout', message: 'more' })).toBeUndefined();
+    expect(await decisionOf(hook, 'SendMessage', { to: 'rogue', message: 'more' })).toBe('deny');
+  });
+
+  it('surfaces a refused spawn as an errored tool_result, starts no helper and lets the run continue', async () => {
+    // Play the SDK's part: the model calls Agent with a built-in type, the SDK runs
+    // the unconditional PreToolUse hook, and on deny returns the reason as the
+    // call's errored tool_result instead of starting a helper.
+    let helperStarted = false;
+    scriptedRun = async function* (options) {
+      const hook = unconditionalHook(options);
+      const input = { subagent_type: 'general-purpose', prompt: 'go' };
+      yield {
+        type: 'assistant',
+        message: { role: 'assistant', content: [{ type: 'tool_use', id: 'tu_spawn', name: 'Agent', input }] },
+        parent_tool_use_id: null,
+        session_id: 'sess-1',
+      } as unknown as SDKMessage;
+      const res = await callTool(hook, 'Agent', input);
+      const denied = res.hookSpecificOutput?.permissionDecision === 'deny';
+      if (!denied) helperStarted = true;
+      yield {
+        type: 'user',
+        message: {
+          role: 'user',
+          content: [
+            {
+              type: 'tool_result',
+              tool_use_id: 'tu_spawn',
+              content: denied ? res.hookSpecificOutput!.permissionDecisionReason : 'started',
+              is_error: denied,
+            },
+          ],
+        },
+        parent_tool_use_id: null,
+        session_id: 'sess-1',
+      } as unknown as SDKMessage;
+    };
+    const { events } = await runExclusive();
+    expect(helperStarted).toBe(false);
+    const result = events.find(
+      (e): e is Extract<UnifiedEvent, { type: 'tool_result' }> => e.type === 'tool_result' && e.toolUseId === 'tu_spawn',
+    );
+    expect(result?.isError).toBe(true);
+    expect(String(result?.summary)).toMatch(/subagentsExclusive/);
+    expect(events.some((e) => e.type === 'subagent_started')).toBe(false);
+    expect(events.filter((e) => e.type === 'error')).toEqual([]);
+    expect(events.some((e) => e.type === 'result')).toBe(true);
+  });
+
+  it('refuses the run pre-dispatch when subagents is empty or absent', async () => {
+    const ClaudeCodeAdapter = await importAdapter();
+    for (const subagents of [[], undefined]) {
+      capturedOptions = null;
+      const events: UnifiedEvent[] = await collectEvents(
+        new ClaudeCodeAdapter().execute(
+          createTestParams({ model: 'sonnet-4.6', subagents, subagentsExclusive: true }),
+        ),
+      );
+      const error = events.find((e): e is Extract<UnifiedEvent, { type: 'error' }> => e.type === 'error');
+      expect(error?.error, String(subagents)).toBeInstanceOf(AdapterToolPolicyError);
+      expect((error!.error as AdapterToolPolicyError).subagentsExclusive).toBe('no-definitions');
+      expect(capturedOptions).toBeNull();
+    }
+  });
+
+  it('lets other tools through untouched', async () => {
+    const { hook } = await runExclusive();
+    expect(await callTool(hook, 'Read', { file_path: '/x' })).toEqual({ continue: true });
+  });
+
+  it('leaves built-in agent types alone when the flag is unset', async () => {
+    const ClaudeCodeAdapter = await importAdapter();
+    await collectEvents(
+      new ClaudeCodeAdapter().execute(createTestParams({ model: 'sonnet-4.6', subagents: exclusiveDefs })),
+    );
+    const hook = unconditionalHook(capturedOptions);
+    expect(await callTool(hook, 'Agent', { subagent_type: 'general-purpose', prompt: 'go' })).toEqual({
+      continue: true,
+    });
+    expect(await callTool(hook, 'Agent', { prompt: 'go' })).toEqual({ continue: true });
+  });
+});
+
+describe('claude-code — the hook-authority switch (sdk-surface-probe leg 6)', () => {
+  it('defaults to authoritative', async () => {
+    expect(CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE).toBe(true);
+    const ClaudeCodeAdapter = await importAdapter();
+    expect(new ClaudeCodeAdapter().subagentsExclusiveHookAuthoritative).toBe(
+      CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE,
+    );
+  });
+
+  it('refuses a subagentsExclusive run pre-dispatch when the hook is not authoritative', async () => {
+    const ClaudeCodeAdapter = await importAdapter();
+    const adapter = new ClaudeCodeAdapter();
+    adapter.subagentsExclusiveHookAuthoritative = false;
+    const events: UnifiedEvent[] = await collectEvents(
+      adapter.execute(
+        createTestParams({ model: 'sonnet-4.6', subagents: exclusiveDefs, subagentsExclusive: true }),
+      ),
+    );
+    const error = events.find((e): e is Extract<UnifiedEvent, { type: 'error' }> => e.type === 'error');
+    expect(error?.error).toBeInstanceOf(AdapterToolPolicyError);
+    expect((error!.error as AdapterToolPolicyError).subagentsExclusive).toBe('hook-not-authoritative');
+    // Nothing dispatched — the SDK was never reached.
+    expect(capturedOptions).toBeNull();
+  });
+
+  it('does not affect a run without subagentsExclusive', async () => {
+    const ClaudeCodeAdapter = await importAdapter();
+    const adapter = new ClaudeCodeAdapter();
+    adapter.subagentsExclusiveHookAuthoritative = false;
+    const events = await collectEvents(
+      adapter.execute(createTestParams({ model: 'sonnet-4.6', subagents: exclusiveDefs })),
+    );
+    expect(events.filter((e) => e.type === 'error')).toEqual([]);
+    expect(capturedOptions).not.toBeNull();
   });
 });
 

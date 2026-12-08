@@ -52,6 +52,7 @@ import {
   probeToolGating,
   isPorousCombination,
   porousCombinationWarning,
+  CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE,
 } from '../tool-groups.js';
 import type { ToolGroup } from '../tool-groups.js';
 import {
@@ -449,6 +450,28 @@ export function isOwnSubagentAddress(
   if (to.length < 6) return false;
   const matches = [...ownTaskIds].filter((id) => id.startsWith(to));
   return matches.length === 1;
+}
+
+/**
+ * The `subagentsExclusive` predicate of the unconditional `PreToolUse` hook (M06/A01):
+ * the deny reason for an `Agent`/`Task` call whose `subagent_type` does not name a
+ * definition in `subagents` exactly, or `undefined` when the call may proceed. An
+ * omitted type and every SDK built-in type are refused; the match is exact (no case
+ * folding, no trimming). Only consulted when the run set `subagentsExclusive: true`.
+ */
+export function subagentsExclusiveDenial(
+  toolInput: Record<string, unknown> | undefined,
+  definitionNames: ReadonlySet<string>,
+): string | undefined {
+  const type = toolInput?.subagent_type;
+  if (typeof type === 'string' && definitionNames.has(type)) return undefined;
+  const allowed = [...definitionNames].map((n) => JSON.stringify(n)).join(', ');
+  const named =
+    typeof type === 'string' ? `subagent_type ${JSON.stringify(type)}` : 'a call with no subagent_type';
+  return (
+    `Refused: this run may only start its own defined agent types (subagentsExclusive), and ${named} ` +
+    `is not one of them. Call the Agent tool again with subagent_type set exactly to one of: ${allowed}.`
+  );
 }
 
 // --- Debug logging ---
@@ -1168,6 +1191,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   private latestRun: RunContext | null = null;
   /** Populated by factory when a provider is configured. */
   _providerConfig?: Record<string, unknown>;
+  /**
+   * Whether the unconditional `PreToolUse` hook is authoritative over
+   * `bypassPermissions` and `autoApproveTools` at the pinned SDK — see
+   * {@link CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE}, whose value is the
+   * default here (A01 Tool gating, M06 L2; verified by `sdk-surface-probe` leg 6).
+   * When `false`, a run with `subagentsExclusive: true` is refused before dispatch.
+   */
+  subagentsExclusiveHookAuthoritative: boolean = CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE;
 
   /**
    * Stop every run this adapter has in flight. The signature names no run, and a
@@ -1299,7 +1330,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // resolution and before anything touches the SDK: fail-closed means nothing
     // is dispatched, not that the run is torn down after starting. Delivered as
     // an `error` event, never a throw (M01/M13: the iterator never throws).
-    const policyError = checkToolPolicy(this.architecture, params);
+    const policyError = checkToolPolicy(this.architecture, params, {
+      hookAuthoritative: this.subagentsExclusiveHookAuthoritative,
+    });
     if (policyError) {
       this.forgetRun(run);
       yield { type: 'error', error: policyError, phase: 'init' };
@@ -1350,6 +1383,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // `name` (the PreToolUse hook below); read by that hook's outbound predicate.
     const ownTaskIds = new Set<string>();
     const ownAgentNames = new Set<string>();
+    // `subagentsExclusive` (M06/A01): the only agent types an `Agent`/`Task` call may
+    // name. `null` when the flag is off; the pre-dispatch gate above has already
+    // refused a run that sets it with no definitions.
+    const exclusiveAgentTypes =
+      params.subagentsExclusive === true ? new Set((params.subagents ?? []).map((s) => s.name)) : null;
 
     const pathScope = probePathScope('claude-code', params);
     const softScope = pathScope.requested && pathScope.strength === 'soft';
@@ -1632,7 +1670,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // `dontAsk`, and neither consults `canUseTool` for an ordinary tool — a predicate
     // there would never fire. Hooks run in every permission mode. The same hook
     // records the `name` of every `Agent`/`Task` spawn, since that is the handle the
-    // model is told to address.
+    // model is told to address, and — with `subagentsExclusive: true` — denies an
+    // `Agent`/`Task` call whose `subagent_type` names no definition in `subagents`
+    // (an errored tool_result; the run continues, no new UnifiedEvent). Hook, not
+    // `canUseTool`, for the same reason: it must hold under `bypassPermissions` and
+    // with `Agent` in `autoApproveTools` (`allowedTools`), which skip `canUseTool`.
     {
       const existingHooks = (options.hooks ?? {}) as Record<string, unknown[]>;
       options.hooks = {
@@ -1646,8 +1688,23 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                   tool_name?: string;
                   tool_input?: Record<string, unknown>;
                 };
-                if ((toolName === 'Agent' || toolName === 'Task') && typeof toolInput?.name === 'string') {
-                  ownAgentNames.add(toolInput.name);
+                if (toolName === 'Agent' || toolName === 'Task') {
+                  // Definitions-only delegation: refused before any helper starts, so a
+                  // denied spawn never registers a name `SendMessage` could address.
+                  const refusal = exclusiveAgentTypes
+                    ? subagentsExclusiveDenial(toolInput, exclusiveAgentTypes)
+                    : undefined;
+                  if (refusal !== undefined) {
+                    return {
+                      continue: true,
+                      hookSpecificOutput: {
+                        hookEventName: 'PreToolUse',
+                        permissionDecision: 'deny',
+                        permissionDecisionReason: refusal,
+                      },
+                    };
+                  }
+                  if (typeof toolInput?.name === 'string') ownAgentNames.add(toolInput.name);
                 }
                 if (toolName !== 'SendMessage') return { continue: true };
                 const to = toolInput?.to;

@@ -555,12 +555,20 @@ export function checkToolPolicy(
  * refuse a non-matching `Agent`/`Task` call at call time. Where it is not, a
  * claude-code run with `subagentsExclusive: true` is refused before dispatch.
  *
- * Kept `false` — the fail-closed value — until the hook's definitions-only
- * predicate is wired in the claude-code adapter and the SDK surface probe
- * confirms the hook is authoritative; flipping it before then would let the
- * flag go silently inert, spawning exactly what the consumer forbade.
+ * `true`: the definitions-only predicate is wired into the claude-code adapter's
+ * unconditional (matcher-less) `PreToolUse` hook, and hooks run in every
+ * permission mode. `sdk-surface-probe` leg 6 verifies that a `PreToolUse` deny on
+ * `Agent`/`Task` holds under `bypassPermissions` and with `Agent` named in
+ * `autoApproveTools` at the pinned SDK; should the leg find it does not hold at
+ * a pin, flip this to `false` — the fail-closed value — and every claude-code run
+ * with `subagentsExclusive: true` is refused pre-dispatch with
+ * `AdapterToolPolicyError` (`subagentsExclusive: 'hook-not-authoritative'`)
+ * instead of running with the flag silently inert.
+ *
+ * This is the single source of truth: `ClaudeCodeAdapter` takes the default of
+ * its `subagentsExclusiveHookAuthoritative` field from it.
  */
-export const CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE = false;
+export const CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE = true;
 
 /** Run context for the `subagentsExclusive` leg of {@link checkToolPolicy}. */
 export interface SubagentsExclusiveGateOptions {

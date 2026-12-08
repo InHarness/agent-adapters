@@ -564,10 +564,10 @@ describe('checkToolPolicy — subagentsExclusive (M06 definitions-only delegatio
     }
   });
 
-  it('defaults to the hook-authority switch', () => {
+  it('defaults to the hook-authority switch, which is authoritative', () => {
+    expect(CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE).toBe(true);
     const err = checkToolPolicy('claude-code', { subagentsExclusive: true, subagents: defs });
-    if (CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE) expect(err).toBeUndefined();
-    else expect(err!.subagentsExclusive).toBe('hook-not-authoritative');
+    expect(err).toBeUndefined();
   });
 
   it('reports a group refusal and the subagentsExclusive refusal together', () => {
