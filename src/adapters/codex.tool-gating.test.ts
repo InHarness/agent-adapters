@@ -120,6 +120,43 @@ describe('codex tool gating — refusal is total and pre-dispatch', () => {
     },
   );
 
+  it('accepts all four memberless denies together and dispatches the run', async () => {
+    const events = await run({
+      disallowedToolGroups: ['delegation', 'orchestration', 'product-surface', 'mcp-resources'],
+    });
+    expect(events.some((e) => e.type === 'error' && e.error instanceof AdapterToolPolicyError)).toBe(false);
+    expect(threadsStarted).toBe(1);
+  });
+
+  it('still refuses when a memberless deny rides along with shell', async () => {
+    const events = await run({ disallowedToolGroups: ['delegation', 'shell'] });
+    const errors = events.filter((e) => e.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect((errors[0].error as AdapterToolPolicyError).unenforceable).toEqual(['shell']);
+    expect(threadsStarted).toBe(0);
+  });
+
+  // keepToolGroups resolves to a deny of every group it does not name, so a
+  // keep-list that omits shell or file-read refuses like a direct deny.
+  it.each([
+    [['web'], ['shell', 'file-read']],
+    [['shell'], ['file-read']],
+    [['file-read'], ['shell']],
+  ] as const)('refuses keepToolGroups %j, which denies %j', async (keep, refused) => {
+    const events = await run({ keepToolGroups: [...keep] });
+    const errors = events.filter((e) => e.type === 'error');
+    expect(errors).toHaveLength(1);
+    expect(errors[0].error).toBeInstanceOf(AdapterToolPolicyError);
+    expect([...(errors[0].error as AdapterToolPolicyError).unenforceable].sort()).toEqual([...refused].sort());
+    expect(threadsStarted).toBe(0);
+  });
+
+  it('accepts a keep-list naming both shell and file-read (memberless groups denied)', async () => {
+    const events = await run({ keepToolGroups: ['shell', 'file-read', 'file-write', 'web'] });
+    expect(events.some((e) => e.type === 'error' && e.error instanceof AdapterToolPolicyError)).toBe(false);
+    expect(threadsStarted).toBe(1);
+  });
+
   // No partial application: the enforceable half of the request must not be
   // applied on its own.
   it('does not apply the enforceable remainder of a refused request', async () => {

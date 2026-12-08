@@ -9,6 +9,7 @@ import {
   PLAN_MODE_DENY_GROUPS,
   ALL_TOOL_GROUPS,
   MEMBERLESS_ESCAPE_SURFACE,
+  checkToolPolicy,
   probeToolGating,
 } from '../tool-groups.js';
 
@@ -83,6 +84,17 @@ describe('gemini excludeTools derivation', () => {
   it('leaves delegation available under the plan-mode preset', () => {
     expect(geminiExcludedTools([...PLAN_MODE_DENY_GROUPS])).not.toContain('codebase_investigator');
   });
+
+  it.each(['orchestration', 'product-surface', 'mcp-resources'] as const)(
+    'accepts a %s deny — no member at the pin, nothing excluded, probe soft',
+    (group) => {
+      expect(checkToolPolicy('gemini', { disallowedToolGroups: [group] })).toBeUndefined();
+      expect(geminiExcludedTools([group])).toEqual([]);
+      const [report] = probeToolGating('gemini', [group]);
+      expect(report.strength).toBe('soft');
+      expect(report.escapeSurfaces).toContain(MEMBERLESS_ESCAPE_SURFACE);
+    },
+  );
 
   it('covers every group in the vocabulary that has members at the pin', () => {
     for (const group of ALL_TOOL_GROUPS) {

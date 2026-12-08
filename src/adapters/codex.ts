@@ -192,6 +192,20 @@ export class CodexAdapter implements RuntimeAdapter {
     // and `planMode: true`, which desugars into ['file-write','shell'],
     // therefore refuses here too instead of silently delivering a read-only
     // sandbox with a live shell.
+    //
+    // Codex keeps NO group→identifier table: `file-write` and `web` map onto
+    // whole-run ThreadOptions below, and every other group is decided by
+    // `checkToolPolicy` alone. `delegation`, `orchestration`, `product-surface`
+    // and `mcp-resources` have no member at the pin (codex has no subagent
+    // concept and no built-in in those classes), so a deny of any of them is
+    // ACCEPTED — the probe reports `soft` with the memberless escape surface —
+    // while `shell` / `file-read` in the same request still refuse the whole run.
+    // `keepToolGroups` resolves to a deny of every group it does not name, so a
+    // keep-list that omits `shell` or `file-read` refuses exactly like a direct
+    // deny. L7 pin-bump audit (A02): every `@openai/codex-sdk` bump checks that no
+    // member appeared in those four memberless groups — a new built-in there is
+    // ungated until the mapping names it, and naming it re-decides the group's
+    // cell (a member with no primitive refuses the run).
     const policyError = checkToolPolicy('codex', params);
     if (policyError) {
       yield { type: 'error', error: policyError, phase: 'init' };

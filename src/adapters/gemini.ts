@@ -240,8 +240,13 @@ const GEMINI_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // positive lists are the only route by which gemini's strength could rise from
   // 'soft' to 'hard'.
   delegation: ['codebase_investigator', 'cli_help', 'generalist', 'confucius'],
-  // No member at the pin (M18 L2 `∅`): a deny is accepted and removes nothing.
-  // The pin-bump audit checks that no member appeared.
+  // No member at the pin (M18 L2 `∅`): no registered tool launches workflows or
+  // remote agents, addresses a human UI / the account / notifications / the
+  // harness's own modes, or reads MCP resources. The `excludeTools` entry is
+  // empty, a deny is accepted, and the probe reports `soft` with the memberless
+  // escape surface. L7 pin-bump audit (A04): every `@google/gemini-cli-core` bump
+  // checks that no member appeared in these three classes — with a deny-only
+  // primitive, a new tool there is reachable until this table names it.
   orchestration: [],
   'product-surface': [],
   'mcp-resources': [],

@@ -13,6 +13,7 @@ import {
   PLAN_MODE_DENY_GROUPS,
   ALL_TOOL_GROUPS,
   MEMBERLESS_ESCAPE_SURFACE,
+  checkToolPolicy,
   probeToolGating,
 } from '../tool-groups.js';
 
@@ -111,6 +112,17 @@ describe('opencode permission derivation', () => {
       expect(SERVER_BUCKETS.has(bucket), `unknown bucket "${bucket}" would be silently ignored`).toBe(true);
     }
   });
+
+  it.each(['orchestration', 'product-surface', 'mcp-resources'] as const)(
+    'accepts a %s deny — no member at the pin, no bucket written, probe soft',
+    (group) => {
+      expect(checkToolPolicy('opencode', { disallowedToolGroups: [group] })).toBeUndefined();
+      expect(buildOpencodePermissions([group])).toEqual({ '*': 'allow' });
+      const [report] = probeToolGating('opencode', [group]);
+      expect(report.strength).toBe('soft');
+      expect(report.escapeSurfaces).toContain(MEMBERLESS_ESCAPE_SURFACE);
+    },
+  );
 
   it('covers every group in the vocabulary — only a memberless group maps to an empty bucket set', () => {
     for (const group of ALL_TOOL_GROUPS) {

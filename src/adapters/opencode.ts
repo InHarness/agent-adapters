@@ -125,8 +125,13 @@ const OPENCODE_PERMISSION_BUCKETS: Record<ToolGroup, string[]> = {
   // `task` is the server's delegation bucket. See the fold below: a `file-read`
   // deny also denies it on this adapter.
   delegation: ['task'],
-  // No member at the pin (M18 L2 `∅`): a deny is accepted and writes no bucket.
-  // The pin-bump audit checks that no member appeared.
+  // No member at the pin (M18 L2 `∅`): no permission bucket launches workflows
+  // or remote agents, addresses a human UI / the account / notifications / the
+  // harness's own modes, or reads MCP resources. A deny is accepted, writes no
+  // bucket, and the probe reports `soft` with the memberless escape surface.
+  // L7 pin-bump audit (A03): every bump of `@opencode-ai/sdk` OR the `opencode`
+  // binary checks that no tool or bucket appeared in these three classes — one
+  // that did is ungated until this table names it.
   orchestration: [],
   'product-surface': [],
   'mcp-resources': [],
