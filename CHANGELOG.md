@@ -3,7 +3,7 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.20.0] — 2026-12-08
 
 > **Breaking.** On claude-code a deny you already pass now takes away more than it did. Read *Breaking* below before upgrading. The new tool groups also widen `ToolGroup`: an exhaustive `switch` over it needs three new arms.
 
@@ -36,6 +36,8 @@ All notable changes to `@inharness-ai/agent-adapters` are documented here. Forma
 
 - README "Tool gating" covers all eight groups, `keepToolGroups`, `subagentsExclusive` and the claude-code orchestration implication. "Path scoping" now states that path-scope does not reach agents launched by an orchestration tool: deny `orchestration` if the filesystem limit must hold for every agent the run can start.
 - On claude-code the skill tool and the remaining shell aliases are listed as `shell` members, and the core (task tracking, `ToolSearch`, `AskUserQuestion`) is described by what it does. This documents existing behaviour only.
+
+[0.20.0]: https://github.com/InHarness/agent-adapters/compare/v0.11.0...v0.20.0
 
 ## [0.11.0] — 2026-12-08
 
