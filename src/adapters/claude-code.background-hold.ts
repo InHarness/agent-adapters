@@ -56,6 +56,29 @@ export function classifyTaskType(raw: unknown): { taskType: BackgroundTaskType; 
 }
 
 /**
+ * The background kinds a run's EFFECTIVE M18 deny set takes away (M17 L2), kind by
+ * kind: each kind is started by a tool of one group — `'shell'` and `'monitor'` by
+ * `shell` members (Bash with `run_in_background`, `Monitor`), `'workflow'` by an
+ * `orchestration` member (`Workflow`). Pass the effective set, implied
+ * `orchestration` included, so a `shell` deny (which implies `orchestration` on
+ * claude-code) leaves no kind at all, while an `orchestration` deny with `shell`
+ * kept removes only `'workflow'`.
+ *
+ * Suppression is a SKIP, never a degradation to report: the consumer removed the
+ * tool that starts the kind, so its absence is the requested outcome. The
+ * `claude_disallowBackgroundBash` lever is independent of this set.
+ */
+export function suppressedBackgroundTaskTypes(groups: readonly string[]): ReadonlySet<BackgroundTaskType> {
+  const suppressed = new Set<BackgroundTaskType>();
+  if (groups.includes('shell')) {
+    suppressed.add('shell');
+    suppressed.add('monitor');
+  }
+  if (groups.includes('orchestration')) suppressed.add('workflow');
+  return suppressed;
+}
+
+/**
  * An agent-team teammate is NOT a subagent (M06): it is not an agent this run
  * spawned, so it gets no `subagent_*` lifecycle, nothing on the unified stream,
  * and no place in the hold's tracked set. Its `task_started` carries this kind
@@ -219,12 +242,13 @@ export function createTaskRegistry(): TaskRegistry {
 export function projectBackgroundTasks(
   registry: TaskRegistry,
   engineReported: Record<string, unknown>[],
+  suppressed: ReadonlySet<BackgroundTaskType> = new Set(),
 ): BackgroundTaskRef[] {
   const tracked: BackgroundTaskRef[] = [];
   const seenIds = new Set<string>();
   for (const id of registry.inFlight) {
     const kind = registry.kind(id);
-    if (kind?.isBackground !== true) continue;
+    if (kind?.isBackground !== true || suppressed.has(kind.taskType)) continue;
     seenIds.add(id);
     tracked.push({
       taskId: id,
@@ -241,7 +265,7 @@ export function projectBackgroundTasks(
       // for work that never produced a `task_started` we saw.
       registry.kind(t.id)?.taskType ?? (typeof t.type === 'string' ? t.type : undefined),
     );
-    if (!kind.isBackground) continue;
+    if (!kind.isBackground || suppressed.has(kind.taskType)) continue;
     seenIds.add(t.id);
     fromEngine.push({
       taskId: t.id,

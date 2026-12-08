@@ -61,6 +61,7 @@ import {
   isMainModelActivity,
   isTeammateTaskType,
   projectBackgroundTasks,
+  suppressedBackgroundTaskTypes,
   BACKGROUND_WAKEUP_GRACE_MS,
   MAX_BACKGROUND_HOLD_MS,
 } from './claude-code.background-hold.js';
@@ -1144,6 +1145,7 @@ export {
   createTaskRegistry,
   createBackgroundHold,
   projectBackgroundTasks,
+  suppressedBackgroundTaskTypes,
 } from './claude-code.background-hold.js';
 export type { TaskKind, TaskRegistry, BackgroundHold, HoldExpiry } from './claude-code.background-hold.js';
 
@@ -1351,7 +1353,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       subagentsExclusive: params.subagentsExclusive === true,
     }).map((r) => r.group);
     const toolPolicy = buildClaudeCodeToolPolicy(effectiveGroups);
-    const shellDenied = deniedGroups.includes('shell');
+    // Background kinds this run cannot start (M17 L2), read off the EFFECTIVE set
+    // so the implied `orchestration` counts: `shell` takes 'shell' and 'monitor',
+    // `orchestration` takes 'workflow'. A skip, never a warning.
+    const suppressedTaskTypes = suppressedBackgroundTaskTypes(effectiveGroups);
 
     // Denying reads or writes while the shell stays live is not a filesystem
     // boundary — say so once, and let the run proceed.
@@ -2813,12 +2818,13 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
               if (isReentry && !(previousCycleOpen && previousPatchedStatus === undefined)) {
                 hold.rearmCap();
               }
-              if (kind.isBackground && shellDenied) {
-                // A background task IS a shell task, and this run has no shell.
-                // M18 says the capability is simply OFF — a skip, not a
-                // degradation to report — so nothing is emitted for it, exactly
-                // as on an adapter whose SDK cannot background work at all.
-                // Falling through to the subagent branch would mislabel it.
+              if (kind.isBackground && suppressedTaskTypes.has(kind.taskType)) {
+                // This kind's starting tool is denied (M17 L2: `shell` takes
+                // 'shell'/'monitor', `orchestration` takes 'workflow'), so for this
+                // run the kind does not exist — a skip, not a degradation to
+                // report — and nothing is emitted for it, exactly as on an adapter
+                // whose SDK cannot background work. Falling through to the
+                // subagent branch would mislabel it.
               } else if (kind.isBackground) {
                 // Routed into a tracked unit's lifecycle family — background_task_*
                 // here, subagent_* below. Those two families, and nothing else,
@@ -2874,8 +2880,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
               const kind = tasks.kind(taskId);
               if (teammateTaskIds.has(taskId)) {
                 // Teammate — see task_started above.
-              } else if (kind?.isBackground && shellDenied) {
-                // See task_started above — background capability is off.
+              } else if (kind?.isBackground && suppressedTaskTypes.has(kind.taskType)) {
+                // See task_started above — this kind is suppressed.
               } else if (kind?.isBackground) {
                 hold.rearmCap();
                 yield {
@@ -2931,8 +2937,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
               const wasTracked = tasks.inFlight.has(taskId);
               patchedStatusById.delete(taskId);
               tasks.settle(taskId);
-              if (kind?.isBackground && shellDenied) {
-                // See task_started above — background capability is off.
+              if (kind?.isBackground && suppressedTaskTypes.has(kind.taskType)) {
+                // See task_started above — this kind is suppressed.
               } else if (kind?.isBackground) {
                 hold.rearmCap();
                 yield {
@@ -3011,17 +3017,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
             // The union of that and our own tracking, filtered to background work only,
             // is `projectBackgroundTasks()` — see its JSDoc for why a subagent must
             // never appear here even though it does hold the session.
-            // With `shell` denied the run has no background-task capability at
-            // all, so the field is never populated — the same silence as the
-            // suppressed `background_task_*` events above.
-            const backgroundTasks = shellDenied
-              ? []
-              : projectBackgroundTasks(tasks, [
-                  ...(Array.isArray(resultEvent.background_tasks)
-                    ? (resultEvent.background_tasks as Record<string, unknown>[])
-                    : []),
-                  ...(stopHookReported ?? []),
-                ]);
+            // Kinds the run's denies suppress are left out, kind by kind — the
+            // same silence as the suppressed `background_task_*` events above
+            // (with `shell` denied, the implied `orchestration` leaves no kind).
+            const backgroundTasks = projectBackgroundTasks(
+              tasks,
+              [
+                ...(Array.isArray(resultEvent.background_tasks)
+                  ? (resultEvent.background_tasks as Record<string, unknown>[])
+                  : []),
+                ...(stopHookReported ?? []),
+              ],
+              suppressedTaskTypes,
+            );
 
             if (resultEvent.subtype === 'success') {
               const claudeUsage = normalizeClaudeUsage(resultEvent.usage) ?? { inputTokens: 0, outputTokens: 0 };

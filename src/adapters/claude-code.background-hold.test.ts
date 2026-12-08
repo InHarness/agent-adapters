@@ -15,6 +15,7 @@ import {
   projectBackgroundTasks,
   classifyTaskType,
   isMainModelActivity,
+  suppressedBackgroundTaskTypes,
   BACKGROUND_WAKEUP_GRACE_MS,
   MAX_BACKGROUND_HOLD_MS,
 } from './claude-code.background-hold.js';
@@ -36,6 +37,31 @@ describe('classifyTaskType', () => {
     // sending a kind we have never seen, must not have real subagents misrouted.
     expect(classifyTaskType(undefined)).toEqual({ taskType: 'subagent', isBackground: false });
     expect(classifyTaskType('quantum_task')).toEqual({ taskType: 'quantum_task', isBackground: false });
+  });
+});
+
+describe('suppressedBackgroundTaskTypes', () => {
+  it('takes shell and monitor under shell, workflow under orchestration', () => {
+    expect([...suppressedBackgroundTaskTypes([])]).toEqual([]);
+    expect([...suppressedBackgroundTaskTypes(['shell'])].sort()).toEqual(['monitor', 'shell']);
+    expect([...suppressedBackgroundTaskTypes(['orchestration'])]).toEqual(['workflow']);
+    // The effective set on claude-code: a shell deny implies orchestration.
+    expect([...suppressedBackgroundTaskTypes(['shell', 'orchestration'])].sort()).toEqual([
+      'monitor',
+      'shell',
+      'workflow',
+    ]);
+    expect([...suppressedBackgroundTaskTypes(['web', 'file-read'])]).toEqual([]);
+  });
+
+  it('filters the projection kind by kind', () => {
+    const r = createTaskRegistry();
+    r.start('bg-shell', 'local_bash', 'sleep 5');
+    r.start('bg-workflow', 'local_workflow', 'flow');
+    const suppressed = suppressedBackgroundTaskTypes(['orchestration']);
+    expect(
+      projectBackgroundTasks(r, [{ id: 'bg-engine', type: 'workflow', description: 'reported' }], suppressed),
+    ).toEqual([{ taskId: 'bg-shell', taskType: 'shell', description: 'sleep 5' }]);
   });
 });
 

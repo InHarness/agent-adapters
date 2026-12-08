@@ -1388,3 +1388,101 @@ describe('claude-code — abort while a user-input request is outstanding', () =
     expect(events.some((e) => e.type === 'result')).toBe(true);
   });
 });
+
+// --- Background kinds suppressed per M18 group (M17 L2) ---
+
+/**
+ * One task of each background kind — a backgrounded Bash (`local_bash` → 'shell'),
+ * a `Monitor` ('monitor') and a `Workflow` run (`local_workflow` → 'workflow') —
+ * each starting, reporting progress and still in flight at the turn's `result`,
+ * then settling while the engine stays quiet, so the grace window ends the run.
+ */
+function everyBackgroundKindScript(): Script {
+  const kinds: Array<[string, string, string]> = [
+    ['bg-shell', 'local_bash', 'sleep 5'],
+    ['bg-monitor', 'monitor', 'watch the log'],
+    ['bg-workflow', 'local_workflow', 'release workflow'],
+  ];
+  return async function* ({ prompt }) {
+    const input = (prompt as AsyncIterable<unknown>)[Symbol.asyncIterator]() as AsyncIterator<unknown>;
+    await input.next();
+
+    for (const [id, type, description] of kinds) yield taskStarted(id, type, description);
+    for (const [id, , description] of kinds) yield taskProgress(id, description);
+    yield resultMessage({
+      background_tasks: [
+        { id: 'bg-shell', type: 'shell', status: 'running', description: 'sleep 5' },
+        { id: 'bg-monitor', type: 'monitor', status: 'running', description: 'watch the log' },
+        { id: 'bg-workflow', type: 'workflow', status: 'running', description: 'release workflow' },
+      ],
+    });
+
+    const pull = input.next();
+    for (const [id] of kinds) yield taskNotification(id);
+    await pull;
+  };
+}
+
+function backgroundTaskTypesOf(events: UnifiedEvent[], type: UnifiedEvent['type']): string[] {
+  return events
+    .filter((e) => e.type === type)
+    .map((e) => (e as { taskType: string }).taskType)
+    .sort();
+}
+
+function heldResultTaskTypes(events: UnifiedEvent[]): string[] | undefined {
+  const result = events.find((e) => e.type === 'result');
+  const tasks = result && 'backgroundTasks' in result ? result.backgroundTasks : undefined;
+  return tasks?.map((t) => t.taskType).sort();
+}
+
+describe('claude-code — background kinds suppressed per deny group (M17 L2)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  async function run(extra: Parameters<typeof createTestParams>[0]): Promise<UnifiedEvent[]> {
+    script = everyBackgroundKindScript();
+    const { ClaudeCodeAdapter } = await import('./claude-code.js');
+    const adapter = new ClaudeCodeAdapter();
+    return drainWithClock(adapter.execute(createTestParams({ streamingInput: true, ...extra })));
+  }
+
+  it('emits every kind when nothing is denied', async () => {
+    const events = await run({});
+    expect(backgroundTaskTypesOf(events, 'background_task_started')).toEqual(['monitor', 'shell', 'workflow']);
+    expect(backgroundTaskTypesOf(events, 'background_task_completed')).toEqual(['monitor', 'shell', 'workflow']);
+    expect(heldResultTaskTypes(events)).toEqual(['monitor', 'shell', 'workflow']);
+  });
+
+  it('orchestration denied with shell kept: shell and monitor still emitted, workflow suppressed', async () => {
+    const events = await run({ disallowedToolGroups: ['orchestration'] });
+    expect(backgroundTaskTypesOf(events, 'background_task_started')).toEqual(['monitor', 'shell']);
+    expect(backgroundTaskTypesOf(events, 'background_task_progress')).toEqual(['monitor', 'shell']);
+    expect(backgroundTaskTypesOf(events, 'background_task_completed')).toEqual(['monitor', 'shell']);
+    expect(heldResultTaskTypes(events)).toEqual(['monitor', 'shell']);
+    // A skip, never a degradation to report — and never misrouted to subagent_*.
+    expect(events.filter((e) => e.type === 'warning')).toEqual([]);
+    expect(events.some((e) => e.type.startsWith('subagent_'))).toBe(false);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+  });
+
+  it('orchestration implied by a delegation deny suppresses workflow the same way', async () => {
+    const events = await run({ disallowedToolGroups: ['delegation'] });
+    expect(backgroundTaskTypesOf(events, 'background_task_started')).toEqual(['monitor', 'shell']);
+    expect(heldResultTaskTypes(events)).toEqual(['monitor', 'shell']);
+    expect(events.filter((e) => e.type === 'warning')).toEqual([]);
+  });
+
+  it('shell denied (orchestration implied) leaves no background kind at all, silently', async () => {
+    const events = await run({ disallowedToolGroups: ['shell'] });
+    expect(events.some((e) => e.type.startsWith('background_task_'))).toBe(false);
+    expect(events.some((e) => e.type.startsWith('subagent_'))).toBe(false);
+    expect(heldResultTaskTypes(events)).toBeUndefined();
+    expect(events.filter((e) => e.type === 'warning')).toEqual([]);
+    expect(events.some((e) => e.type === 'result')).toBe(true);
+  });
+});
