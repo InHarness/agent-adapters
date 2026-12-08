@@ -9,7 +9,12 @@
 
 import { describe, it, expect } from 'vitest';
 import { buildOpencodePermissions, opencodeEffectiveDeniedGroups } from './opencode.js';
-import { PLAN_MODE_DENY_GROUPS, TOOL_GROUPS } from '../tool-groups.js';
+import {
+  PLAN_MODE_DENY_GROUPS,
+  ALL_TOOL_GROUPS,
+  MEMBERLESS_ESCAPE_SURFACE,
+  probeToolGating,
+} from '../tool-groups.js';
 
 // Confirmed against the opencode 1.4.6 binary, whose own read-only agent preset
 // is `{"*":"deny", grep, glob, list, bash, webfetch, websearch, codesearch,
@@ -101,16 +106,19 @@ describe('opencode permission derivation', () => {
   // The silent-ignore escape surface makes this assertion load-bearing rather
   // than cosmetic: an unrecognised bucket name enforces nothing at all.
   it('emits only bucket names the running server actually consumes', () => {
-    const p = buildOpencodePermissions([...TOOL_GROUPS]);
+    const p = buildOpencodePermissions([...ALL_TOOL_GROUPS]);
     for (const bucket of Object.keys(p)) {
       expect(SERVER_BUCKETS.has(bucket), `unknown bucket "${bucket}" would be silently ignored`).toBe(true);
     }
   });
 
-  it('covers every group in the vocabulary — no group maps to an empty bucket set', () => {
-    for (const group of TOOL_GROUPS) {
+  it('covers every group in the vocabulary — only a memberless group maps to an empty bucket set', () => {
+    for (const group of ALL_TOOL_GROUPS) {
       const p = buildOpencodePermissions([group]);
-      expect(Object.keys(p).filter((k) => k !== '*').length, group).toBeGreaterThan(0);
+      const buckets = Object.keys(p).filter((k) => k !== '*');
+      const memberless = probeToolGating('opencode', [group])[0].escapeSurfaces.includes(MEMBERLESS_ESCAPE_SURFACE);
+      if (memberless) expect(buckets, group).toEqual([]);
+      else expect(buckets.length, group).toBeGreaterThan(0);
     }
   });
 });

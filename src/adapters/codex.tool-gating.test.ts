@@ -95,7 +95,7 @@ describe('codex tool gating — sandboxMode composes narrowest-wins', () => {
 });
 
 describe('codex tool gating — refusal is total and pre-dispatch', () => {
-  it.each(['shell', 'file-read', 'delegation'] as const)(
+  it.each(['shell', 'file-read'] as const)(
     'refuses %s, which ThreadOptions cannot express at all',
     async (group) => {
       const events = await run({ disallowedToolGroups: [group] });
@@ -107,6 +107,16 @@ describe('codex tool gating — refusal is total and pre-dispatch', () => {
       expect(threadsStarted).toBe(0);
       expect(events.some((e) => e.type === 'result')).toBe(false);
       expect(events.some((e) => e.type === 'adapter_ready')).toBe(false);
+    },
+  );
+
+  // Memberless at the pin (codex has no subagent concept): nothing to remove,
+  // so the deny is accepted rather than refusing the run.
+  it.each(['delegation', 'orchestration', 'product-surface', 'mcp-resources'] as const)(
+    'accepts a %s deny — no member at the pin',
+    async (group) => {
+      const events = await run({ disallowedToolGroups: [group] });
+      expect(events.some((e) => e.type === 'error' && e.error instanceof AdapterToolPolicyError)).toBe(false);
     },
   );
 

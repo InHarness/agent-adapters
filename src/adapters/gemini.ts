@@ -240,6 +240,11 @@ const GEMINI_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // positive lists are the only route by which gemini's strength could rise from
   // 'soft' to 'hard'.
   delegation: ['codebase_investigator', 'cli_help', 'generalist', 'confucius'],
+  // No member at the pin (M18 L2 `∅`): a deny is accepted and removes nothing.
+  // The pin-bump audit checks that no member appeared.
+  orchestration: [],
+  'product-surface': [],
+  'mcp-resources': [],
 };
 
 /** Tool names to exclude for a set of denied groups. */

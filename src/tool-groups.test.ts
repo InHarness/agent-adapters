@@ -3,7 +3,9 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  ALL_TOOL_GROUPS,
   TOOL_GROUPS,
+  MEMBERLESS_ESCAPE_SURFACE,
   PLAN_MODE_DENY_GROUPS,
   resolveDeniedGroups,
   probeToolGating,
@@ -14,6 +16,98 @@ import {
 import { AdapterToolPolicyError } from './types.js';
 
 const ADAPTERS = ['claude-code', 'codex', 'opencode', 'gemini'] as const;
+
+const NEW_GROUPS = ['orchestration', 'product-surface', 'mcp-resources'] as const;
+
+describe('ALL_TOOL_GROUPS', () => {
+  it('is the whole ToolGroup union, in canonical order', () => {
+    expect(ALL_TOOL_GROUPS).toEqual([
+      'shell',
+      'file-read',
+      'file-write',
+      'web',
+      'delegation',
+      'orchestration',
+      'product-surface',
+      'mcp-resources',
+    ]);
+  });
+
+  it('keeps TOOL_GROUPS as a deprecated alias of the same constant', () => {
+    expect(TOOL_GROUPS).toBe(ALL_TOOL_GROUPS);
+  });
+
+  it('accepts the three new groups as known, not as unknown strings', () => {
+    const { groups, unknown } = resolveDeniedGroups({ disallowedToolGroups: [...NEW_GROUPS] });
+    expect(groups).toEqual([...NEW_GROUPS]);
+    expect(unknown).toEqual([]);
+  });
+});
+
+describe('memberless groups (no member at the adapter pin)', () => {
+  // ac-on-an-adapter-with-no-member-of-a-req
+  it('accepts the deny and reports it soft with the canon escape surface', () => {
+    const memberless: Array<[string, readonly string[]]> = [
+      ['codex', ['delegation', ...NEW_GROUPS]],
+      ['opencode', NEW_GROUPS],
+      ['opencode-openrouter', NEW_GROUPS],
+      ['gemini', NEW_GROUPS],
+    ];
+    for (const [arch, groups] of memberless) {
+      for (const report of probeToolGating(arch, groups as ToolGroup[])) {
+        expect(report.enforceable, `${arch}/${report.group}`).toBe(true);
+        expect(report.strength, `${arch}/${report.group}`).toBe('soft');
+        expect(report.escapeSurfaces, `${arch}/${report.group}`).toEqual([MEMBERLESS_ESCAPE_SURFACE]);
+      }
+      expect(checkToolPolicy(arch, { disallowedToolGroups: groups as ToolGroup[] }), arch).toBeUndefined();
+    }
+  });
+
+  it('names the surface in the exact canon wording', () => {
+    expect(MEMBERLESS_ESCAPE_SURFACE).toBe(
+      'no member at this pin; a member added by a peer-SDK bump is not gated until the mapping names it',
+    );
+  });
+
+  // ac-on-codex-denying-delegation-is-accept
+  it('accepts a delegation deny on codex and reports it soft', () => {
+    const [report] = probeToolGating('codex', ['delegation']);
+    expect(report).toMatchObject({ group: 'delegation', enforceable: true, strength: 'soft' });
+    expect(checkToolPolicy('codex', { disallowedToolGroups: ['delegation'] })).toBeUndefined();
+  });
+
+  it('reports the new claude-code groups soft, with the orchestration escape surface named', () => {
+    for (const report of probeToolGating('claude-code', [...NEW_GROUPS])) {
+      expect(report.enforceable, report.group).toBe(true);
+      expect(report.strength, report.group).toBe('soft');
+      expect(report.escapeSurfaces, report.group).not.toContain(MEMBERLESS_ESCAPE_SURFACE);
+    }
+    const [orch] = probeToolGating('claude-code', ['orchestration']);
+    expect(orch.escapeSurfaces.join(' ')).toMatch(/workflow or a remote trigger/);
+    const [deleg] = probeToolGating('claude-code', ['delegation']);
+    expect(deleg.escapeSurfaces.join(' ')).toMatch(/subagentsExclusive/);
+    const [shell] = probeToolGating('claude-code', ['shell']);
+    expect(shell.escapeSurfaces).toHaveLength(2);
+  });
+
+  it('refuses the new groups on an unknown architecture (no primitive, members unknown)', () => {
+    for (const report of probeToolGating('does-not-exist', [...NEW_GROUPS])) {
+      expect(report.strength).toBe('none');
+    }
+    expect(checkToolPolicy('does-not-exist', { disallowedToolGroups: ['orchestration'] })).toBeDefined();
+  });
+
+  // ac-a-requested-group-with-no-primitive-o
+  it('still refuses a group that has members but no primitive, with no partial application', () => {
+    const err = checkToolPolicy('codex', { disallowedToolGroups: ['shell', 'delegation', 'web'] });
+    expect(err).toBeInstanceOf(AdapterToolPolicyError);
+    expect(err!.unenforceable).toEqual(['shell']);
+    expect(err!.enforceable).toEqual([
+      { group: 'web', strength: 'hard' },
+      { group: 'delegation', strength: 'soft' },
+    ]);
+  });
+});
 
 describe('resolveDeniedGroups', () => {
   it('is a no-op when nothing is requested (backward compatible)', () => {
@@ -70,13 +164,13 @@ describe('probeToolGating', () => {
     expect(probeToolGating('claude-code', ['shell', 'shell'])).toHaveLength(1);
   });
 
-  it('reports `delegation` per adapter: soft on claude-code and gemini, hard on opencode, refused on codex', () => {
+  it('reports `delegation` per adapter: soft on claude-code and gemini, hard on opencode, memberless soft on codex', () => {
     const strength = (arch: string) => probeToolGating(arch, ['delegation'])[0].strength;
     expect(strength('claude-code')).toBe('soft');
     expect(strength('gemini')).toBe('soft');
     expect(strength('opencode')).toBe('hard');
-    expect(strength('codex')).toBe('none');
-    expect(checkToolPolicy('codex', { disallowedToolGroups: ['delegation'] })).toBeDefined();
+    expect(strength('codex')).toBe('soft');
+    expect(checkToolPolicy('codex', { disallowedToolGroups: ['delegation'] })).toBeUndefined();
   });
 
   it('keeps delegation out of the plan-mode preset', () => {
@@ -106,26 +200,26 @@ describe('probeToolGating', () => {
   });
 
   it('caps every gemini group at soft — excludeTools has no allow-list counterpart', () => {
-    for (const report of probeToolGating('gemini', [...TOOL_GROUPS])) {
+    for (const report of probeToolGating('gemini', [...ALL_TOOL_GROUPS])) {
       expect(report.strength).toBe('soft');
       expect(report.escapeSurfaces.length).toBeGreaterThan(0);
     }
   });
 
-  it('reports opencode as hard across the board (server-side refusal, verified buckets)', () => {
-    for (const report of probeToolGating('opencode', [...TOOL_GROUPS])) {
+  it('reports opencode as hard for every group with members (server-side refusal, verified buckets)', () => {
+    for (const report of probeToolGating('opencode', ['shell', 'file-read', 'file-write', 'web', 'delegation'])) {
       expect(report.strength).toBe('hard');
     }
   });
 
   it('reports claude-code as soft across the board — a catalog gate is not a sandbox', () => {
-    for (const report of probeToolGating('claude-code', [...TOOL_GROUPS])) {
+    for (const report of probeToolGating('claude-code', [...ALL_TOOL_GROUPS])) {
       expect(report.strength).toBe('soft');
     }
   });
 
   it('unknown architectures fall back to no enforcement', () => {
-    for (const report of probeToolGating('does-not-exist', [...TOOL_GROUPS])) {
+    for (const report of probeToolGating('does-not-exist', [...ALL_TOOL_GROUPS])) {
       expect(report.enforceable).toBe(false);
       expect(report.strength).toBe('none');
     }
@@ -135,7 +229,7 @@ describe('probeToolGating', () => {
   // means the gate is a model-behaviour gate at best, never a sandbox.
   it('never reports a group as hard when it has a documented escape surface', () => {
     for (const arch of [...ADAPTERS, 'claude-code-ollama', 'opencode-openrouter']) {
-      for (const report of probeToolGating(arch, [...TOOL_GROUPS])) {
+      for (const report of probeToolGating(arch, [...ALL_TOOL_GROUPS])) {
         if (report.escapeSurfaces.length > 0) {
           expect(report.strength, `${arch}/${report.group}`).not.toBe('hard');
         }
@@ -144,7 +238,7 @@ describe('probeToolGating', () => {
   });
 
   it('names the surface rather than merely flagging it', () => {
-    for (const report of probeToolGating('gemini', [...TOOL_GROUPS])) {
+    for (const report of probeToolGating('gemini', [...ALL_TOOL_GROUPS])) {
       for (const surface of report.escapeSurfaces) {
         expect(typeof surface).toBe('string');
         expect(surface.length).toBeGreaterThan(20);
@@ -159,7 +253,7 @@ describe('checkToolPolicy (the pre-dispatch gate)', () => {
   });
 
   it('permits every enforceable group', () => {
-    expect(checkToolPolicy('opencode', { disallowedToolGroups: [...TOOL_GROUPS] })).toBeUndefined();
+    expect(checkToolPolicy('opencode', { disallowedToolGroups: [...ALL_TOOL_GROUPS] })).toBeUndefined();
   });
 
   it('refuses a group with no primitive, carrying which ones', () => {
@@ -248,5 +342,5 @@ describe('isPorousCombination', () => {
 });
 
 function byCanonicalOrder(a: ToolGroup, b: ToolGroup): number {
-  return TOOL_GROUPS.indexOf(a) - TOOL_GROUPS.indexOf(b);
+  return ALL_TOOL_GROUPS.indexOf(a) - ALL_TOOL_GROUPS.indexOf(b);
 }

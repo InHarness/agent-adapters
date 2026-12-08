@@ -43,27 +43,74 @@ import type { RuntimeExecuteParams } from './types.js';
 import { AdapterToolPolicyError } from './types.js';
 
 /**
- * A class of built-in tool capability. An adapter maps its SDK's tool
- * identifiers onto these — never the reverse.
+ * A class of built-in tool capability. The meanings are normative: an adapter
+ * maps its SDK's tool identifiers onto these — never the reverse.
  *
  * - `shell` — executing an OS command in any form, INCLUDING background-process
- *   inspection and any general-purpose code-execution tool (a JS REPL counts).
- * - `file-read` — reading, listing or searching files.
- * - `file-write` — creating, editing or deleting files, and persisting memory.
+ *   inspection, monitoring and stopping, any general-purpose code-execution tool
+ *   (a JS REPL is a shell), and invoking a skill, since a skill can drive the
+ *   shell.
+ * - `file-read` — reading, listing or searching files, notebooks included.
+ * - `file-write` — creating, editing or deleting files, persisting memory, and
+ *   entering or leaving a separate working tree.
  * - `web` — fetching URLs and web search.
- * - `delegation` — spawning, listing or messaging a helper agent: the
- *   subagent-spawning tool under every alias, and the tools that continue or
- *   enumerate one. Denying it closes the whole delegation surface directly,
- *   instead of relying on deny-propagation into each spawned helper — which is
- *   what stops a helper from laundering a capability the parent denied.
+ * - `delegation` — spawning, listing or messaging a helper agent OF THIS RUN:
+ *   the subagent-spawning tool under every alias, and the tools that continue or
+ *   enumerate one. It covers spawns of the run's own subagent definitions and of
+ *   the SDK's built-in agent types alike (`subagentsExclusive` narrows it to the
+ *   former). Denying it closes the delegation surface outright instead of
+ *   relying on deny-propagation into each spawned helper — which is what stops a
+ *   helper from laundering a capability the parent denied.
+ * - `orchestration` — launching agents through a harness-level orchestrator
+ *   rather than as a helper of this run: running a multi-agent workflow and
+ *   firing a remote trigger. Those agents are outside deny-propagation, which is
+ *   why an adapter may imply this group from others. Denying it also removes the
+ *   `'workflow'` task kind.
+ * - `product-surface` — tools that address a human UI, the account,
+ *   notifications or the harness's own modes rather than the task: plan-mode
+ *   transitions, out-of-band messages to the user, findings and feedback
+ *   reports, design and project surfaces, onboarding, notifications, skill and
+ *   goal proposals, artifacts and push notifications.
+ * - `mcp-resources` — the BUILT-INS that list, read or refresh the resources and
+ *   tools of connected MCP servers. The tools an MCP server itself serves stay
+ *   outside every group.
+ *
+ * Not a group: the CORE — task tracking, deferred-tool search and the
+ * user-input request — is kept under every deny.
  *
  * Widening this union is a breaking change for a consumer that switches on it
- * exhaustively — `delegation` arrived in 0.9.12.
+ * exhaustively — `delegation` arrived in 0.9.12; `orchestration`,
+ * `product-surface` and `mcp-resources` in 0.15.0.
  */
-export type ToolGroup = 'shell' | 'file-read' | 'file-write' | 'web' | 'delegation';
+export type ToolGroup =
+  | 'shell'
+  | 'file-read'
+  | 'file-write'
+  | 'web'
+  | 'delegation'
+  | 'orchestration'
+  | 'product-surface'
+  | 'mcp-resources';
 
-/** The complete group vocabulary. Anything outside it refuses the run. */
-export const TOOL_GROUPS: readonly ToolGroup[] = ['shell', 'file-read', 'file-write', 'web', 'delegation'];
+/**
+ * The whole {@link ToolGroup} union as an ordered constant — the complete group
+ * vocabulary of THIS library version. Anything outside it refuses the run, and
+ * `keepToolGroups` resolves against it: every group not kept is denied, so a
+ * group added by a later version is denied for every consumer of that field.
+ */
+export const ALL_TOOL_GROUPS: readonly ToolGroup[] = [
+  'shell',
+  'file-read',
+  'file-write',
+  'web',
+  'delegation',
+  'orchestration',
+  'product-surface',
+  'mcp-resources',
+];
+
+/** @deprecated Use {@link ALL_TOOL_GROUPS}; kept as an alias of the same constant. */
+export const TOOL_GROUPS: readonly ToolGroup[] = ALL_TOOL_GROUPS;
 
 /**
  * Enforcement strength for one group on one adapter.
@@ -72,7 +119,10 @@ export const TOOL_GROUPS: readonly ToolGroup[] = ['shell', 'file-read', 'file-wr
  *   server-side refusal before the tool executes.
  * - `soft` — the tool is removed from the model's context/catalog. A
  *   model-behaviour gate, not a sandbox.
- * - `none` — no primitive at all; requesting this group refuses the run.
+ * - `none` — the group has members on this adapter but no primitive removes
+ *   them; requesting it refuses the run. A group with NO member at the
+ *   adapter's pin is never `none`: it is accepted and reported `soft` (see
+ *   MEMBERLESS).
  */
 export type ToolGatingStrength = 'hard' | 'soft' | 'none';
 
@@ -111,6 +161,21 @@ type GroupMatrix = Record<ToolGroup, { strength: ToolGatingStrength; escapeSurfa
 
 const NONE = { strength: 'none' as const, escapeSurfaces: [] };
 
+/**
+ * The escape surface of a group with no member at the adapter's pin. Exact
+ * wording is canon (M18 L2): a consumer may match on it.
+ */
+export const MEMBERLESS_ESCAPE_SURFACE =
+  'no member at this pin; a member added by a peer-SDK bump is not gated until the mapping names it';
+
+/**
+ * A group with no member on the adapter at its pin. There is nothing to remove,
+ * so a deny is ACCEPTED (it does not refuse the run) and reported `soft` with
+ * the canon escape surface — only a group that has members but no primitive
+ * refuses.
+ */
+const MEMBERLESS = { strength: 'soft' as const, escapeSurfaces: [MEMBERLESS_ESCAPE_SURFACE] };
+
 // claude-code: the deny rides the built-in allow-list on `options.tools` plus
 // `disallowedTools` as backstop — never the shared `permissions.allow`/`deny`
 // surface, which M15 path-scope and auto-approval also write and which could
@@ -121,6 +186,7 @@ const CLAUDE_CODE_MATRIX: GroupMatrix = {
     strength: 'soft',
     escapeSurfaces: [
       'a spawned subagent does not natively inherit the parent run\'s tool denies; the adapter propagates the deny into every subagent definition it sends, but a built-in subagent type the SDK spawns on its own is outside that reach',
+      'propagation only carries the deny into helpers the delegation tools create; for no delegated execution at all, deny `delegation` outright rather than relying on propagation into each helper',
     ],
   },
   'file-read': {
@@ -136,7 +202,20 @@ const CLAUDE_CODE_MATRIX: GroupMatrix = {
       'a built-in MCP web-fetch identifier the deny mechanism does not reliably filter',
     ],
   },
-  delegation: { strength: 'soft', escapeSurfaces: [] },
+  delegation: {
+    strength: 'soft',
+    escapeSurfaces: [
+      'with `delegation` kept and `subagentsExclusive` unset, the spawning tool accepts the SDK\'s built-in agent types as well as the run\'s own definitions, so a helper the consumer never defined can be started — set `subagentsExclusive` to close it at call time',
+    ],
+  },
+  orchestration: {
+    strength: 'soft',
+    escapeSurfaces: [
+      'with `orchestration` kept, agents launched by a workflow or a remote trigger are not this run\'s helpers, so neither deny-propagation into subagent definitions nor `subagentsExclusive` reaches them; with no capability group, `delegation` or `subagentsExclusive` requested nothing implies an `orchestration` deny and the surface is open — deny `orchestration` to close it',
+    ],
+  },
+  'product-surface': { strength: 'soft', escapeSurfaces: [] },
+  'mcp-resources': { strength: 'soft', escapeSurfaces: [] },
 };
 
 // codex: `ThreadOptions` has a whole-run `sandboxMode` and a web-search toggle,
@@ -155,8 +234,13 @@ const CODEX_MATRIX: GroupMatrix = {
   // out loud on every run that denies file-write without denying shell.
   'file-write': { strength: 'hard', escapeSurfaces: [] },
   web: { strength: 'hard', escapeSurfaces: [] },
-  // No subagent primitive the adapter can remove.
-  delegation: NONE,
+  // Codex has no subagent concept, no orchestrator, no product-surface and no
+  // MCP-resource built-ins at its pin: nothing to remove, so a deny is accepted
+  // (a loosening — `delegation` used to refuse).
+  delegation: MEMBERLESS,
+  orchestration: MEMBERLESS,
+  'product-surface': MEMBERLESS,
+  'mcp-resources': MEMBERLESS,
 };
 
 // opencode: the strongest of the four. Server-side `permission` buckets with a
@@ -177,6 +261,9 @@ const OPENCODE_MATRIX: GroupMatrix = {
   // group on opencode, because the server folds delegation into the read
   // permission — see src/adapters/opencode.ts.
   delegation: { strength: 'hard', escapeSurfaces: [] },
+  orchestration: MEMBERLESS,
+  'product-surface': MEMBERLESS,
+  'mcp-resources': MEMBERLESS,
 };
 
 // gemini: exclusion happens when the tool registry is built, BEFORE the
@@ -200,6 +287,9 @@ const GEMINI_MATRIX: GroupMatrix = {
   'file-write': { strength: 'soft', escapeSurfaces: [GEMINI_DENY_ONLY] },
   web: { strength: 'soft', escapeSurfaces: [GEMINI_DENY_ONLY] },
   delegation: { strength: 'soft', escapeSurfaces: [GEMINI_DENY_ONLY] },
+  orchestration: MEMBERLESS,
+  'product-surface': MEMBERLESS,
+  'mcp-resources': MEMBERLESS,
 };
 
 /** No known primitive — every group refuses. The safe default for a custom
@@ -210,6 +300,9 @@ const UNKNOWN_MATRIX: GroupMatrix = {
   'file-write': NONE,
   web: NONE,
   delegation: NONE,
+  orchestration: NONE,
+  'product-surface': NONE,
+  'mcp-resources': NONE,
 };
 
 function matrixFor(architecture: string): GroupMatrix {
@@ -231,12 +324,12 @@ function matrixFor(architecture: string): GroupMatrix {
 }
 
 function isToolGroup(value: unknown): value is ToolGroup {
-  return typeof value === 'string' && (TOOL_GROUPS as readonly string[]).includes(value);
+  return typeof value === 'string' && (ALL_TOOL_GROUPS as readonly string[]).includes(value);
 }
 
 /** What {@link resolveDeniedGroups} computed for a run. */
 export interface ResolvedToolGroups {
-  /** Preset-derived ∪ explicitly requested, deduplicated, in `TOOL_GROUPS` order. */
+  /** Preset-derived ∪ explicitly requested, deduplicated, in `ALL_TOOL_GROUPS` order. */
   groups: ToolGroup[];
   /** Entries that are not a known group. Non-empty ⇒ the run is refused. */
   unknown: string[];
@@ -267,9 +360,9 @@ export function resolveDeniedGroups(
     else if (!unknown.includes(String(entry))) unknown.push(String(entry));
   }
 
-  // Stable `TOOL_GROUPS` order so the resolved set is comparable by value —
+  // Stable `ALL_TOOL_GROUPS` order so the resolved set is comparable by value —
   // session-resume's immutability check compares these structurally.
-  return { groups: TOOL_GROUPS.filter((g) => seen.has(g)), unknown, requested };
+  return { groups: ALL_TOOL_GROUPS.filter((g) => seen.has(g)), unknown, requested };
 }
 
 /**
@@ -307,12 +400,14 @@ export function probeToolGating(
  * may proceed.
  *
  * Backed by the same matrix as {@link probeToolGating}, so probe output and the
- * actual refusal can never disagree. There is NO PARTIAL APPLICATION: if any
- * requested group is unenforceable, nothing runs — the remaining enforceable
+ * actual refusal can never disagree. Only a group that HAS MEMBERS on the
+ * adapter but no primitive (`none`) refuses; a memberless group is accepted as
+ * `soft`. There is NO PARTIAL APPLICATION: if any requested group is
+ * unenforceable, nothing runs — the remaining enforceable
  * groups are not applied on their own.
  *
  * Deliberately not exported from the package root: the public M18 surface is
- * `ToolGroup`, `PLAN_MODE_DENY_GROUPS`, `probeToolGating` and
+ * `ToolGroup`, `ALL_TOOL_GROUPS`, `PLAN_MODE_DENY_GROUPS`, `probeToolGating` and
  * `AdapterToolPolicyError`. Adapters call this internally so four `execute()`
  * bodies do not each re-derive the same decision.
  */

@@ -134,7 +134,7 @@ export {
 // Built-in tool gating (M18) — deny-groups, the plan-mode preset, and the
 // pre-dispatch strength/escape-surface probe
 export type { ToolGroup, ToolGatingStrength, ToolGatingReport } from './tool-groups.js';
-export { probeToolGating, TOOL_GROUPS, PLAN_MODE_DENY_GROUPS } from './tool-groups.js';
+export { probeToolGating, ALL_TOOL_GROUPS, TOOL_GROUPS, PLAN_MODE_DENY_GROUPS } from './tool-groups.js';
 
 // Subagent definition validation + the unified `subagent_completed.status` map
 export { validateSubagents, mapSubagentStatus } from './subagents.js';

@@ -125,6 +125,11 @@ const OPENCODE_PERMISSION_BUCKETS: Record<ToolGroup, string[]> = {
   // `task` is the server's delegation bucket. See the fold below: a `file-read`
   // deny also denies it on this adapter.
   delegation: ['task'],
+  // No member at the pin (M18 L2 `∅`): a deny is accepted and writes no bucket.
+  // The pin-bump audit checks that no member appeared.
+  orchestration: [],
+  'product-surface': [],
+  'mcp-resources': [],
 };
 
 /**

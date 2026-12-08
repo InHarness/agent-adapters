@@ -210,6 +210,14 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // must be named here explicitly: an inventory derived from what the SDK
   // advertises would omit them and strand every subagent the run spawned.
   delegation: ['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers', 'Workflow', 'RemoteTrigger'],
+  // Interim: the M18 0.15.0 vocabulary widening lands before this adapter's
+  // inventory is reclassified. Until then the orchestration tools stay in
+  // `delegation` (so a delegation deny still removes them) and the
+  // product-surface / MCP-resource built-ins stay in
+  // CLAUDE_CODE_UNGATED_BUILTINS.
+  orchestration: [],
+  'product-surface': [],
+  'mcp-resources': [],
 };
 
 /**

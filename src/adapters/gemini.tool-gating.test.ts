@@ -5,7 +5,12 @@
 
 import { describe, it, expect } from 'vitest';
 import { geminiExcludedTools } from './gemini.js';
-import { PLAN_MODE_DENY_GROUPS, TOOL_GROUPS } from '../tool-groups.js';
+import {
+  PLAN_MODE_DENY_GROUPS,
+  ALL_TOOL_GROUPS,
+  MEMBERLESS_ESCAPE_SURFACE,
+  probeToolGating,
+} from '../tool-groups.js';
 
 describe('gemini excludeTools derivation', () => {
   it('excludes nothing when nothing is denied (byte-for-byte no-op)', () => {
@@ -79,9 +84,11 @@ describe('gemini excludeTools derivation', () => {
     expect(geminiExcludedTools([...PLAN_MODE_DENY_GROUPS])).not.toContain('codebase_investigator');
   });
 
-  it('covers every group in the vocabulary', () => {
-    for (const group of TOOL_GROUPS) {
-      expect(geminiExcludedTools([group]).length, group).toBeGreaterThan(0);
+  it('covers every group in the vocabulary that has members at the pin', () => {
+    for (const group of ALL_TOOL_GROUPS) {
+      const memberless = probeToolGating('gemini', [group])[0].escapeSurfaces.includes(MEMBERLESS_ESCAPE_SURFACE);
+      if (memberless) expect(geminiExcludedTools([group]), group).toEqual([]);
+      else expect(geminiExcludedTools([group]).length, group).toBeGreaterThan(0);
     }
   });
 });
