@@ -355,13 +355,17 @@
             {
               "id": "u4-p1",
               "scope": "Subagent settings inheritance and subagentToolPolicy mcp__ pass-through, with the subagents and normalize unit tests.",
-              "status": "pending"
+              "status": "done"
             }
           ],
-          "status": "pending",
-          "round": 0,
-          "baseSha": null,
-          "result": null,
+          "status": "committed",
+          "round": 1,
+          "baseSha": "735b8dd551e673f26ec9fd1f284bb9588f3de85d",
+          "result": {
+            "status": "finished",
+            "summary": "Verified: subagentToolPolicy passes mcp__ names through the M18 intersection (normalize tests ~470–500 already cover it); AgentDefinition carries no mcpServers/permissionMode, so the subagent inherits the session-scoped settings incl. mcp__<name>__* rules and the run's path-scope. Production code matched the spec — no change. Added a subagents unit test with a consumer MCP server under soft path-scope asserting mcp__a__* in session allow rules, only file + per-server MCP rules, mcp__ tool name preserved in the agent's tools, and no mcpServers/permissionMode on the definition. typecheck green.",
+            "deviations": []
+          },
           "findings": []
         }
       ]

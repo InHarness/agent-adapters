@@ -212,6 +212,41 @@ describe('claude-code subagent definitions', () => {
     expect(agents.sneaky).not.toHaveProperty('permissionMode');
   });
 
+  // M06 × M04 × M15: the soft-scope MCP rules are SESSION-scoped settings, so a
+  // subagent gets the very same `mcp__<name>__*` pre-approvals as its parent. The
+  // definition carries no MCP config and no permission mode of its own, and its
+  // `mcp__*` tool names survive the toolset mapping — its reach equals the run's.
+  it('a subagent under soft path-scope inherits the session `mcp__<name>__*` rules', async () => {
+    const ClaudeCodeAdapter = await importAdapter();
+    const adapter = new ClaudeCodeAdapter();
+    const subagents: SubagentDefinition[] = [
+      { name: 'mcp-user', description: 'd', prompt: 'p', tools: ['Read', 'mcp__a__search'] },
+    ];
+
+    await collectEvents(
+      adapter.execute(
+        createTestParams({
+          model: 'sonnet-4.6',
+          subagents,
+          cwd: '/tmp/scope-cwd',
+          allowedPaths: ['/tmp/scope-extra'],
+          mcpServers: { a: { type: 'stdio' as const, command: 'a' } },
+        }),
+      ),
+    );
+
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    const settings = capturedOptions?.settings as {
+      permissions: { allow: string[]; deny: string[] };
+    };
+    expect(settings.permissions.allow).toContain('mcp__a__*');
+    expect(settings.permissions.allow.every((r) => /^(Read|Edit|Write)\(|^mcp__[A-Za-z0-9_-]+__\*$/.test(r))).toBe(true);
+    const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
+    expect(agents['mcp-user'].tools).toEqual(['Read', 'mcp__a__search']);
+    expect(agents['mcp-user']).not.toHaveProperty('mcpServers');
+    expect(agents['mcp-user']).not.toHaveProperty('permissionMode');
+  });
+
   // Subagent models bypass the unified model catalog BY DESIGN: a unified alias the
   // catalog knows but the SDK does not is passed through unchanged (and rejected
   // SDK-side), rather than being resolved here.
