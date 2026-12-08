@@ -82,14 +82,18 @@
             {
               "id": "u1-p1",
               "scope": "Reserved-key constant, registration loop, warning text, options.mcpServers built from registeredMcpServers, and the workspace unit tests (in and out of path-scope).",
-              "status": "pending"
+              "status": "done"
             }
           ],
-          "status": "pending",
-          "round": 0,
-          "baseSha": null,
-          "result": null,
-          "findings": []
+          "status": "committed",
+          "round": 1,
+          "baseSha": "9241f77749f8d9fbc1c7097790696c9dbe30e718",
+          "result": {
+            "status": "finished",
+            "deviations": []
+          },
+          "findings": [],
+          "committedEmpty": true
         },
         {
           "id": "u5-scheduling-suppression",
@@ -144,13 +148,17 @@
             {
               "id": "u5-p1",
               "scope": "CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS, effectiveDeny, autoApproveTools stripping, CLAUDE_CODE_DISABLE_CRON env merge and their unit tests.",
-              "status": "pending"
+              "status": "done"
             }
           ],
-          "status": "pending",
-          "round": 0,
-          "baseSha": null,
-          "result": null,
+          "status": "committed",
+          "round": 1,
+          "baseSha": "9241f77749f8d9fbc1c7097790696c9dbe30e718",
+          "result": {
+            "status": "finished",
+            "summary": "Verify-only: kod już realizuje A01 'Scheduling (harness) — hard-suppressed'. CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS = ScheduleWakeup/CronCreate/CronList/CronDelete; effectiveDeny unionuje je zawsze do options.disallowedTools (claude-code.ts:1348) i do każdej definicji subagenta (subagentToolPolicy:398, także tools filtrowane); autoApproveTools filtrowane przez options.disallowedTools (1487–1489); CLAUDE_CODE_DISABLE_CRON='1' dołączane ostatnie do options.env (1445), więc custom_env go nie wyłączy; brak klucza konfiguracji do ponownego włączenia; Monitor pozostaje członkiem grupy shell, poza zestawem tłumionym. Testy jednostkowe w claude-code.tool-gating.test.ts (324–368) pokrywają wszystkie te przypadki. typecheck zielony. Bez zmian w kodzie.",
+            "deviations": []
+          },
           "findings": []
         }
       ]
