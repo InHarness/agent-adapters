@@ -11,9 +11,10 @@ import {
   probeToolGating,
   checkToolPolicy,
   isPorousCombination,
+  CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE,
   type ToolGroup,
 } from './tool-groups.js';
-import { AdapterToolPolicyError } from './types.js';
+import { AdapterToolPolicyError, type SubagentDefinition } from './types.js';
 
 const ADAPTERS = ['claude-code', 'codex', 'opencode', 'gemini'] as const;
 
@@ -493,6 +494,135 @@ describe('AdapterToolPolicyError', () => {
   it('names the unenforceable group in the human-readable message', () => {
     expect(err.message).toContain('shell');
     expect(err.message).toContain('codex');
+  });
+});
+
+describe('checkToolPolicy — subagentsExclusive (M06 definitions-only delegation)', () => {
+  const defs: SubagentDefinition[] = [{ name: 'reviewer', description: 'reviews code', prompt: 'You review.' }];
+  const CLAUDE_FAMILY = ['claude-code', 'claude-code-ollama', 'claude-code-minimax'];
+  const NO_DEFINITION_ADAPTERS = ['codex', 'opencode', 'opencode-openrouter', 'gemini'];
+
+  it('plays no part when absent or false', () => {
+    for (const arch of [...CLAUDE_FAMILY, ...NO_DEFINITION_ADAPTERS]) {
+      expect(checkToolPolicy(arch, { subagents: defs }), arch).toBeUndefined();
+      expect(checkToolPolicy(arch, { subagentsExclusive: false }), arch).toBeUndefined();
+      expect(checkToolPolicy(arch, { subagentsExclusive: false, subagents: [] }), arch).toBeUndefined();
+    }
+  });
+
+  // ac-subagentsexclusive-true-with-no-subag
+  it('refuses true with no definitions — absent or empty — on every adapter', () => {
+    for (const arch of [...CLAUDE_FAMILY, ...NO_DEFINITION_ADAPTERS]) {
+      for (const subagents of [undefined, []]) {
+        const err = checkToolPolicy(
+          arch,
+          { subagentsExclusive: true, subagents },
+          { hookAuthoritative: true },
+        );
+        expect(err, arch).toBeInstanceOf(AdapterToolPolicyError);
+        expect(err!.subagentsExclusive, arch).toBe('no-definitions');
+        expect(err!.unenforceable, arch).toEqual([]);
+        expect(err!.unknownGroups, arch).toEqual([]);
+        expect(err!.message, arch).toContain('delegation');
+      }
+    }
+  });
+
+  // ac-on-an-adapter-that-cannot-enforce-sub
+  it('refuses on adapters without subagentDefinition, even with definitions', () => {
+    for (const arch of NO_DEFINITION_ADAPTERS) {
+      const err = checkToolPolicy(arch, { subagentsExclusive: true, subagents: defs });
+      expect(err, arch).toBeInstanceOf(AdapterToolPolicyError);
+      expect(err!.subagentsExclusive, arch).toBe('unsupported');
+      expect(err!.message, arch).toContain('subagentsExclusive');
+    }
+  });
+
+  it('refuses on an unknown architecture (no subagentDefinition)', () => {
+    const err = checkToolPolicy('does-not-exist', { subagentsExclusive: true, subagents: defs });
+    expect(err!.subagentsExclusive).toBe('unsupported');
+  });
+
+  it('refuses on claude-code while the hook is not authoritative', () => {
+    for (const arch of CLAUDE_FAMILY) {
+      const err = checkToolPolicy(
+        arch,
+        { subagentsExclusive: true, subagents: defs },
+        { hookAuthoritative: false },
+      );
+      expect(err, arch).toBeInstanceOf(AdapterToolPolicyError);
+      expect(err!.subagentsExclusive, arch).toBe('hook-not-authoritative');
+    }
+  });
+
+  it('lets claude-code through when the hook is authoritative', () => {
+    for (const arch of CLAUDE_FAMILY) {
+      expect(
+        checkToolPolicy(arch, { subagentsExclusive: true, subagents: defs }, { hookAuthoritative: true }),
+        arch,
+      ).toBeUndefined();
+    }
+  });
+
+  it('defaults to the hook-authority switch', () => {
+    const err = checkToolPolicy('claude-code', { subagentsExclusive: true, subagents: defs });
+    if (CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE) expect(err).toBeUndefined();
+    else expect(err!.subagentsExclusive).toBe('hook-not-authoritative');
+  });
+
+  it('reports a group refusal and the subagentsExclusive refusal together', () => {
+    const err = checkToolPolicy('codex', {
+      disallowedToolGroups: ['shell', 'web'],
+      subagentsExclusive: true,
+      subagents: defs,
+    });
+    expect(err!.unenforceable).toEqual(['shell']);
+    expect(err!.enforceable).toEqual([{ group: 'web', strength: 'hard' }]);
+    expect(err!.subagentsExclusive).toBe('unsupported');
+  });
+
+  it('refuses even when every requested group is enforceable', () => {
+    const err = checkToolPolicy('gemini', {
+      disallowedToolGroups: ['web'],
+      subagentsExclusive: true,
+      subagents: defs,
+    });
+    expect(err!.unenforceable).toEqual([]);
+    expect(err!.enforceable).toEqual([expect.objectContaining({ group: 'web' })]);
+    expect(err!.subagentsExclusive).toBe('unsupported');
+  });
+
+  it('words a subagentsExclusive-only refusal without the tool-group probe advice', () => {
+    const reasons: Array<[string, Parameters<typeof checkToolPolicy>[1], boolean | undefined, RegExp]> = [
+      ['opencode', { subagentsExclusive: true, subagents: defs }, undefined, /subagentDefinition: true/],
+      ['claude-code', { subagentsExclusive: true }, true, /disallowedToolGroups/],
+      ['claude-code', { subagentsExclusive: true, subagents: defs }, false, /drop `subagentsExclusive`/],
+    ];
+    for (const [arch, params, hookAuthoritative, remedy] of reasons) {
+      const err = checkToolPolicy(arch, params, hookAuthoritative === undefined ? undefined : { hookAuthoritative })!;
+      expect(err.message, arch).toContain('Nothing was dispatched');
+      expect(err.message, arch).toMatch(remedy);
+      expect(err.message, arch).not.toContain('probeToolGating');
+    }
+  });
+
+  it('keeps the probe advice when a group is also refused', () => {
+    const err = checkToolPolicy('codex', {
+      disallowedToolGroups: ['shell'],
+      subagentsExclusive: true,
+      subagents: defs,
+    })!;
+    expect(err.message).toContain('probeToolGating');
+    expect(err.message).toContain('subagentDefinition: true');
+  });
+
+  it('carries the reason through toJSON, and omits it when the flag played no part', () => {
+    const err = checkToolPolicy('opencode', { subagentsExclusive: true, subagents: defs })!;
+    expect(err.toJSON().subagentsExclusive).toBe('unsupported');
+    expect(JSON.parse(JSON.stringify(err)).subagentsExclusive).toBe('unsupported');
+    const plain = checkToolPolicy('codex', { planMode: true })!;
+    expect(plain.subagentsExclusive).toBeUndefined();
+    expect('subagentsExclusive' in plain.toJSON()).toBe(false);
   });
 });
 

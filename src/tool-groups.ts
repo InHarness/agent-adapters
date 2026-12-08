@@ -39,8 +39,9 @@
 // call every MCP tool it was given; the consumer's remedy is to withhold the
 // server.
 
-import type { RuntimeExecuteParams } from './types.js';
+import type { RuntimeExecuteParams, SubagentsExclusiveRefusal } from './types.js';
 import { AdapterToolPolicyError } from './types.js';
+import { architectureCapabilities } from './capabilities.js';
 // Circular on purpose and safe: opencode.ts uses this module only inside
 // functions, and this module calls `opencodeEffectiveDeniedGroups` only at probe
 // time — neither touches the other at module-evaluation time.
@@ -519,16 +520,23 @@ export function probeToolGating(
  */
 export function checkToolPolicy(
   architecture: string,
-  params: Pick<RuntimeExecuteParams, 'disallowedToolGroups' | 'keepToolGroups' | 'planMode'>,
+  params: Pick<
+    RuntimeExecuteParams,
+    'disallowedToolGroups' | 'keepToolGroups' | 'planMode' | 'subagentsExclusive' | 'subagents'
+  >,
+  options: SubagentsExclusiveGateOptions = {},
 ): AdapterToolPolicyError | undefined {
   const { groups, unknown, requested } = resolveDeniedGroups(params);
-  if (!requested) return undefined;
+  const exclusiveRefusal = subagentsExclusiveRefusal(architecture, params, options);
+  if (!requested && exclusiveRefusal === undefined) return undefined;
 
   // Implied records are always enforceable where they arise, so the decision
   // rests on the requested groups alone and the error reports only those.
-  const reports = probeToolGating(architecture, groups).filter((r) => r.impliedBy === undefined);
+  const reports = requested
+    ? probeToolGating(architecture, groups).filter((r) => r.impliedBy === undefined)
+    : [];
   const unenforceable = reports.filter((r) => !r.enforceable).map((r) => r.group);
-  if (unenforceable.length === 0 && unknown.length === 0) return undefined;
+  if (unenforceable.length === 0 && unknown.length === 0 && exclusiveRefusal === undefined) return undefined;
 
   return new AdapterToolPolicyError(architecture, {
     unenforceable,
@@ -536,7 +544,52 @@ export function checkToolPolicy(
     enforceable: reports
       .filter((r) => r.enforceable)
       .map((r) => ({ group: r.group, strength: r.strength })),
+    ...(exclusiveRefusal !== undefined ? { subagentsExclusive: exclusiveRefusal } : {}),
   });
+}
+
+/**
+ * The claude-code hook-authority switch (M06 L2, probed in M18 L7): whether the
+ * unconditional `PreToolUse` hook stays authoritative over `bypassPermissions`
+ * and over an `Agent` named in `autoApproveTools` at the pinned SDK, so it can
+ * refuse a non-matching `Agent`/`Task` call at call time. Where it is not, a
+ * claude-code run with `subagentsExclusive: true` is refused before dispatch.
+ *
+ * Kept `false` — the fail-closed value — until the hook's definitions-only
+ * predicate is wired in the claude-code adapter and the SDK surface probe
+ * confirms the hook is authoritative; flipping it before then would let the
+ * flag go silently inert, spawning exactly what the consumer forbade.
+ */
+export const CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE = false;
+
+/** Run context for the `subagentsExclusive` leg of {@link checkToolPolicy}. */
+export interface SubagentsExclusiveGateOptions {
+  /**
+   * Overrides {@link CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE} for
+   * this decision. Only adapters reporting `subagentDefinition: true` consult it.
+   */
+  hookAuthoritative?: boolean;
+}
+
+/**
+ * Why `subagentsExclusive: true` refuses this run, or `undefined` when it may
+ * proceed (or the flag is absent/`false`). Order: a run with no definitions is
+ * a `delegation` deny on every adapter, so that reason is reported first; then
+ * an adapter that cannot tell a definition from an SDK built-in (keyed on
+ * `subagentDefinition`, no separate flag); then the claude-code hook switch.
+ * Refuse, never warn: under warn-and-ignore the flag would be silently inert.
+ */
+function subagentsExclusiveRefusal(
+  architecture: string,
+  params: Pick<RuntimeExecuteParams, 'subagentsExclusive' | 'subagents'>,
+  options: SubagentsExclusiveGateOptions,
+): SubagentsExclusiveRefusal | undefined {
+  if (params.subagentsExclusive !== true) return undefined;
+  if (!params.subagents || params.subagents.length === 0) return 'no-definitions';
+  if (!architectureCapabilities(architecture).subagentDefinition) return 'unsupported';
+  const authoritative = options.hookAuthoritative ?? CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE;
+  if (!authoritative) return 'hook-not-authoritative';
+  return undefined;
 }
 
 /**

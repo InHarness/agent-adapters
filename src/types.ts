@@ -799,6 +799,31 @@ export interface RuntimeExecuteParams<A extends Architecture = Architecture> {
    */
   subagents?: SubagentDefinition[];
 
+  /**
+   * Definitions-only delegation (M06). When `true`, an `Agent`/`Task` call is
+   * refused before any helper starts unless its agent type names a definition
+   * in {@link subagents} EXACTLY (case-sensitive); a call omitting the agent
+   * type and a call naming an SDK built-in agent type are refused alike.
+   * Addressing a helper this run already spawned (`SendMessage`) is not a spawn
+   * and stays allowed. A refused call surfaces as that call's errored
+   * `tool_result` (`isError: true`).
+   *
+   * Fail-closed, never warn-and-ignore — the run is refused before dispatch
+   * with {@link AdapterToolPolicyError} when:
+   * - `subagents` is absent or empty: a run that may spawn nothing is a
+   *   `delegation` deny and must be written as one (`disallowedToolGroups`);
+   * - the adapter cannot tell a definition from an SDK built-in at spawn time,
+   *   i.e. `architectureCapabilities(arch).subagentDefinition` is `false`
+   *   (codex, opencode, gemini);
+   * - on claude-code, the call-time hook is not authoritative over the run's
+   *   permission posture.
+   *
+   * On claude-code the flag also implies an `orchestration` deny (M18). On
+   * resume the field and, while `true`, the set of definition names are
+   * immutable. Absent or `false` → delegation behaves as before.
+   */
+  subagentsExclusive?: boolean;
+
   cwd?: string;
   /**
    * Filesystem path scoping for the agent's tools — an engine-neutral way to say
@@ -1308,10 +1333,35 @@ export class AdapterBackgroundHoldExpiredError extends AdapterError {
   }
 }
 
+/** Why `subagentsExclusive: true` refused a run — see {@link AdapterToolPolicyError.subagentsExclusive}. */
+export type SubagentsExclusiveRefusal = 'unsupported' | 'no-definitions' | 'hook-not-authoritative';
+
+const SUBAGENTS_EXCLUSIVE_CLAUSE: Record<SubagentsExclusiveRefusal, string> = {
+  'no-definitions':
+    'cannot honor `subagentsExclusive: true` with no `subagents` definitions — a run that may spawn ' +
+    'nothing is a `delegation` deny; write it as `disallowedToolGroups: [\'delegation\']`',
+  unsupported:
+    'cannot enforce `subagentsExclusive` — it does not turn `subagents` into native agent types, so it ' +
+    'cannot tell a definition from an SDK built-in agent type at spawn time',
+  'hook-not-authoritative':
+    'cannot enforce `subagentsExclusive` — the call-time hook that would refuse a non-matching ' +
+    '`Agent`/`Task` call is not authoritative on this adapter',
+};
+
+const SUBAGENTS_EXCLUSIVE_REMEDY: Record<SubagentsExclusiveRefusal, string> = {
+  'no-definitions':
+    'Pass `subagents` definitions, or write the request as `disallowedToolGroups: [\'delegation\']`.',
+  unsupported:
+    'Use an adapter reporting `subagentDefinition: true` in `architectureCapabilities()`, or drop ' +
+    '`subagentsExclusive`.',
+  'hook-not-authoritative':
+    'Use an adapter whose call-time hook is authoritative, or drop `subagentsExclusive`.',
+};
+
 /**
- * A requested {@link ToolGroup} cannot be enforced on the target adapter, or an
- * unknown group string was supplied — so the run was REFUSED before anything
- * was dispatched.
+ * A requested {@link ToolGroup} cannot be enforced on the target adapter, an
+ * unknown group string was supplied, or `subagentsExclusive: true` cannot be
+ * honored (M06) — so the run was REFUSED before anything was dispatched.
  *
  * WHY THIS IS A REFUSAL, NOT A FAILURE. Every other class in this hierarchy
  * ends a run that had already started. This one is raised before the adapter
@@ -1324,7 +1374,11 @@ export class AdapterBackgroundHoldExpiredError extends AdapterError {
  * `{ type: 'error', error, phase: 'init' }` — the iterator never throws
  * (M01/M13). "Pre-dispatch" describes the moment of decision, not the channel.
  * A consumer that needs to decline BEFORE calling `execute()` calls the
- * synchronous `probeToolGating(architecture, groups)` instead.
+ * synchronous `probeToolGating(architecture, groups)` instead. That probe sees
+ * tool groups only and does not foresee a `subagentsExclusive` refusal. That
+ * one is foreseen from `architectureCapabilities(architecture).subagentDefinition`
+ * (`false` always refuses), and from the rule that `subagentsExclusive: true`
+ * without `subagents` definitions is always refused.
  *
  * Carries the adapter id, the groups that could not be enforced, any unknown
  * group strings, and the groups that WOULD have been enforceable together with
@@ -1339,6 +1393,15 @@ export class AdapterToolPolicyError extends AdapterError {
   readonly unknownGroups: string[];
   /** Requested groups that could have been enforced, with their strength. */
   readonly enforceable: Array<{ group: ToolGroup; strength: ToolGatingStrength }>;
+  /**
+   * Why `subagentsExclusive: true` refused the run, when it did (M06):
+   * `'no-definitions'` — no `subagents` were given, so the request is a
+   * `delegation` deny and must be written as one; `'unsupported'` — the adapter
+   * cannot tell a definition from an SDK built-in at spawn time;
+   * `'hook-not-authoritative'` — the call-time hook that would enforce it is not
+   * authoritative on this adapter. Absent when the flag played no part.
+   */
+  readonly subagentsExclusive?: SubagentsExclusiveRefusal;
 
   constructor(
     adapter: string,
@@ -1346,6 +1409,7 @@ export class AdapterToolPolicyError extends AdapterError {
       unenforceable: ToolGroup[];
       unknownGroups: string[];
       enforceable: Array<{ group: ToolGroup; strength: ToolGatingStrength }>;
+      subagentsExclusive?: SubagentsExclusiveRefusal;
     },
   ) {
     const parts: string[] = [];
@@ -1359,18 +1423,30 @@ export class AdapterToolPolicyError extends AdapterError {
         `does not recognize ${detail.unknownGroups.map((g) => `\`${g}\``).join(', ')} as a tool group`,
       );
     }
+    if (detail.subagentsExclusive !== undefined) {
+      parts.push(SUBAGENTS_EXCLUSIVE_CLAUSE[detail.subagentsExclusive]);
+    }
+    const hasGroupProblem = detail.unenforceable.length > 0 || detail.unknownGroups.length > 0;
+    let tail = 'Nothing was dispatched.';
+    if (hasGroupProblem) {
+      tail +=
+        ' Tool gating is fail-closed — no other requested group was applied on its own, because ' +
+        'running with a hole in the policy is worse than not running. Call `probeToolGating()` ' +
+        'before dispatch to check enforceability, drop the unenforceable group, or pick an adapter ' +
+        'that supports it.';
+    }
+    if (detail.subagentsExclusive !== undefined) {
+      tail += ` ${SUBAGENTS_EXCLUSIVE_REMEDY[detail.subagentsExclusive]}`;
+    }
     super(
-      `${adapter} adapter refused the run before dispatch: it ${parts.join(' and ')}. ` +
-        'Tool gating is fail-closed — nothing was dispatched and no other requested group was ' +
-        'applied on its own, because running with a hole in the policy is worse than not running. ' +
-        'Call `probeToolGating()` before dispatch to check enforceability, drop the unenforceable ' +
-        'group, or pick an adapter that supports it.',
+      `${adapter} adapter refused the run before dispatch: it ${parts.join(' and ')}. ${tail}`,
       adapter,
     );
     this.name = 'AdapterToolPolicyError';
     this.unenforceable = detail.unenforceable;
     this.unknownGroups = detail.unknownGroups;
     this.enforceable = detail.enforceable;
+    if (detail.subagentsExclusive !== undefined) this.subagentsExclusive = detail.subagentsExclusive;
   }
 
   override toJSON(): Record<string, unknown> {
@@ -1379,6 +1455,7 @@ export class AdapterToolPolicyError extends AdapterError {
       unenforceable: this.unenforceable,
       unknownGroups: this.unknownGroups,
       enforceable: this.enforceable,
+      ...(this.subagentsExclusive !== undefined ? { subagentsExclusive: this.subagentsExclusive } : {}),
     };
   }
 }
