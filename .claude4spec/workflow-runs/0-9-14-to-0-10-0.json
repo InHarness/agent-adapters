@@ -22,7 +22,7 @@
     "implementation.maxRounds": 5,
     "implementation.gates": "none"
   },
-  "done": false,
+  "done": true,
   "reviewRound": 0,
   "wholeResult": {
     "verdict": "complete",
