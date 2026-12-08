@@ -1109,6 +1109,21 @@ widened but never weakened. The exported constant is `PLAN_MODE_DENY_GROUPS`.
 - `disallowedToolGroups` is **immutable on resume** — and because plan mode is a preset over
   it, flipping `planMode` on resume is a violation through the same check.
 
+### Path scoping — `allowedPaths` / `disallowedPaths`
+
+Bound where the agent's file tools may read and write: `cwd ∪ allowedPaths`, minus
+`disallowedPaths` (`disallowedPaths` > `allowedPaths` > `cwd`). Whether an adapter honors
+the fields is `architectureCapabilities(arch).pathScope`; the enforcement strength (hard,
+OS-enforced / soft, model-visible) is reported by `probePathScope()` and by the
+`adapter_ready` event. An adapter that cannot honor them emits a one-shot `warning` and runs
+unscoped. Both fields are immutable on resume.
+
+**MCP servers are outside the scope.** Path-scope bounds the built-in file tools, not the
+servers you pass in `mcpServers`: no strength, soft or hard, withholds a server you passed,
+and its file reach is not bounded by the scope. On claude-code under soft scope every
+supplied server stays callable. To keep files out of a server's reach, do not pass the
+server.
+
 <!-- anchor: xnf2ezp3 -->
 ### Architecture-specific config
 

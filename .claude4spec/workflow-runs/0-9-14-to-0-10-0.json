@@ -430,14 +430,19 @@
             {
               "id": "u6-p1",
               "scope": "e2e MCP check inside the path-scope describe block, plus the existing precedence and outside-scope tests.",
-              "status": "pending"
+              "status": "done"
             }
           ],
-          "status": "pending",
-          "round": 0,
-          "baseSha": null,
-          "result": null,
-          "findings": []
+          "status": "committed",
+          "round": 1,
+          "baseSha": "306f2965e673356b074ca2e83a4c1108b00b2075",
+          "result": {
+            "status": "finished",
+            "summary": "Test 'a consumer in-process MCP tool stays callable under soft path-scope (no autoApproveTools)' w describe('path scope (allowedPaths / disallowedPaths)') (~1720) jest zgodny z celem: cwd + allowedPaths [extraDir] + createE2eMcpServer(), brak autoApproveTools, asercje strength==='soft', tool_use echo, dopasowany tool_result z isError falsy i 'echo:'. Testy precedencji i blokady Read/Write pod disallowedPaths bez zmian. Kod niezmieniony; typecheck zielony. Dev-pin @anthropic-ai/claude-agent-sdk ^0.3.280 w devDependencies. test:e2e:claude-code nie jest zarejestrowaną komendą (list_commands daje tylko typecheck), więc przebiegu e2e na żywym modelu nie uruchomiłem.",
+            "deviations": []
+          },
+          "findings": [],
+          "committedEmpty": true
         },
         {
           "id": "u7-docs-changelog",
@@ -474,13 +479,17 @@
             {
               "id": "u7-p1",
               "scope": "README.md MCP table row and path-scope section, CHANGELOG.md [0.10.0], package.json version.",
-              "status": "pending"
+              "status": "done"
             }
           ],
-          "status": "pending",
-          "round": 0,
-          "baseSha": null,
-          "result": null,
+          "status": "committed",
+          "round": 1,
+          "baseSha": "306f2965e673356b074ca2e83a4c1108b00b2075",
+          "result": {
+            "status": "finished",
+            "summary": "Verified README claude-code MCP row (reserved `workspace` key, every supplied server callable under soft path-scope, file reach unbounded), CHANGELOG [0.10.0] (behavioural notes + autoApproveTools migration note) and package.json 0.10.0 — all already matched. README had no path-scope section, so added `### Path scoping — allowedPaths / disallowedPaths` before Architecture-specific config, carrying the MCP boundary sentence (no strength, soft or hard, withholds a passed server; file reach not bounded). typecheck green.",
+            "deviations": []
+          },
           "findings": []
         }
       ]
