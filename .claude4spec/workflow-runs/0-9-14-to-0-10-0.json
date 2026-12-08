@@ -24,6 +24,10 @@
   },
   "done": false,
   "reviewRound": 0,
+  "wholeResult": {
+    "verdict": "complete",
+    "findings": []
+  },
   "steps": [
     {
       "id": "w1",
