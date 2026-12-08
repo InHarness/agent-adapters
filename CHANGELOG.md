@@ -3,6 +3,40 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+> **Breaking.** On claude-code a deny you already pass now takes away more than it did. Read *Breaking* below before upgrading. The new tool groups also widen `ToolGroup`: an exhaustive `switch` over it needs three new arms.
+
+### Breaking
+
+- **claude-code: a `shell`, `file-read`, `file-write` or `web` deny also denies `orchestration`** (`Workflow`, `RemoteTrigger`). So do a `delegation` deny and `subagentsExclusive: true`. Agents those tools launch are not this run's helpers: the deny propagation into subagent definitions does not reach them, and neither does `subagentsExclusive`, so left callable they would bypass the deny. The field names and types are unchanged. A run that passes one of these denies now also loses the orchestration tools, and nothing at compile time tells you.
+  - `probeToolGating()` reports the implied group as an extra record with `impliedBy`, which names the groups or the field (`'subagentsExclusive'`) that imply it. Requested groups never carry `impliedBy`.
+  - Implied groups are not compared on resume.
+  - No other adapter has orchestration tools, so nothing changes there.
+
+### Added
+
+- **Three tool groups:** `orchestration` (claude-code `Workflow`, `RemoteTrigger`), `product-surface` (tools that talk to a human UI, the account or the host product: `EnterPlanMode` / `ExitPlanMode`, `SendUserMessage` / `Brief`, `ReportFindings`, `SendFeedback`, notifications, proposals, artifacts and similar) and `mcp-resources` (the engine's own MCP resource and refresh built-ins, never a consumer's `mcp__*` tools). Plan mode does not deny `product-surface`, so a plan-mode run keeps `ExitPlanMode` unless you deny that group yourself.
+- **`keepToolGroups`** (`RuntimeExecuteParams`): the allow-shaped form of `disallowedToolGroups`. The run denies every group of the installed `ALL_TOOL_GROUPS` that is not named in it, including groups a later version adds. That makes it the upgrade-safe way to say "only these".
+  - `keepToolGroups: []` keeps only the core. By contrast, `disallowedToolGroups: []` denies nothing.
+  - It is unioned with `disallowedToolGroups` and the plan-mode preset. Deny wins: a group that is both kept and denied is denied.
+  - An unknown group string refuses the run with `AdapterToolPolicyError`.
+  - It is immutable on resume and compared as the set you passed. Adding or dropping the field on resume is a violation.
+- **`subagentsExclusive`** (`RuntimeExecuteParams`): delegation may start only the agent types defined in `subagents`. On claude-code a spawn naming any other type is refused at call time by the unconditional `PreToolUse` hook. The hook still applies under `bypassPermissions` and to an `Agent` listed in `autoApproveTools`.
+  - The run is refused before dispatch with `AdapterToolPolicyError`, and its `subagentsExclusive` field says why: there are no definitions (`'no-definitions'`), the adapter cannot tell a definition from a built-in agent type (`'unsupported'`, every adapter except claude-code), or the hook is not authoritative at the pinned SDK (`'hook-not-authoritative'`).
+  - It is immutable on resume. While it is `true`, the set of `subagents` names is immutable too.
+- **`ALL_TOOL_GROUPS`**: the whole `ToolGroup` vocabulary of the installed version, exported. `TOOL_GROUPS` stays as a deprecated alias.
+- **`impliedBy`** on `ToolGatingReport`, and an optional third argument to `probeToolGating()` (`{ subagentsExclusive }`). The two-argument call means what it did before. opencode also reports its existing `file-read` → `delegation` implication this way.
+
+### Loosened
+
+- **codex: a `delegation` deny is accepted and reported `soft`, instead of refusing the run.** codex has no tool in that group, so there is nothing to remove. The same applies to `orchestration`, `product-surface` and `mcp-resources` on codex, and to those three groups on opencode and gemini. The report carries the escape surface `no member at this pin; a member added by a peer-SDK bump is not gated until the mapping names it`. If you relied on that refusal, you no longer get it. Only a group that has members on the adapter but no way to remove them (codex `shell`, `file-read`) still refuses.
+
+### Documentation
+
+- README "Tool gating" covers all eight groups, `keepToolGroups`, `subagentsExclusive` and the claude-code orchestration implication. "Path scoping" now states that path-scope does not reach agents launched by an orchestration tool: deny `orchestration` if the filesystem limit must hold for every agent the run can start.
+- On claude-code the skill tool and the remaining shell aliases are listed as `shell` members, and the core (task tracking, `ToolSearch`, `AskUserQuestion`) is described by what it does. This documents existing behaviour only.
+
 ## [0.11.0] — 2026-12-08
 
 > **No runtime change.** The built `dist/` is byte-identical to 0.10.0. This release ships documentation and tests for the 0.10.0 behaviour. There is nothing to migrate.

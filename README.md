@@ -987,6 +987,9 @@ interface RuntimeExecuteParams {
   model: string;                               // model alias or full model ID
   autoApproveTools?: string[];                 // tools usable without an approval prompt (NEVER restricts)
   disallowedToolGroups?: ToolGroup[];          // built-in capability classes this run may not use — see "Tool gating"
+  keepToolGroups?: ToolGroup[];                // allow-shaped: deny every group NOT named here — see "Tool gating"
+  subagents?: SubagentDefinition[];            // consumer-defined helper agents
+  subagentsExclusive?: boolean;                // delegation may start only the agents in `subagents`
   builtinMCPServers?: string[];                // builtin MCP server names (consumer hint)
   allowedMCPTools?: string[];                  // allowed MCP tools (consumer hint)
   mcpServers?: Record<string, McpServerConfig>; // MCP servers — adapters read this
@@ -1006,13 +1009,15 @@ interface RuntimeExecuteParams {
 
 `builtinMCPServers` and `allowedMCPTools` are consumer-level hints — the consumer (e.g. orchestrator) resolves them into concrete `mcpServers` entries before calling the adapter. Adapters only read `mcpServers`.
 
-### Tool gating — `disallowedToolGroups`
+### Tool gating — `disallowedToolGroups` / `keepToolGroups`
 
 Remove whole **classes** of built-in capability from a single run, declared once in
 engine-neutral terms and realized by each adapter with its own SDK primitive.
 
 ```ts
-type ToolGroup = 'shell' | 'file-read' | 'file-write' | 'web' | 'delegation';
+type ToolGroup =
+  | 'shell' | 'file-read' | 'file-write' | 'web'
+  | 'delegation' | 'orchestration' | 'product-surface' | 'mcp-resources';
 
 await collectEvents(adapter.execute({
   prompt: 'Summarise this repo.',
@@ -1028,10 +1033,24 @@ await collectEvents(adapter.execute({
 | `file-read` | reading, listing or searching files |
 | `file-write` | creating, editing or deleting files, and persisting memory |
 | `web` | fetching URLs and web search |
-| `delegation` | spawning, listing or messaging a helper agent (claude-code `Agent`/`Task`, `SendMessage`, `ListAgents`/`ListPeers`) — added in 0.9.12 |
+| `delegation` | spawning, listing or messaging a helper agent of this run (claude-code `Agent`/`Task`, `SendMessage`, `ListAgents`/`ListPeers`) — added in 0.9.12 |
+| `orchestration` | launching agent work of its own, outside this run's helpers (claude-code `Workflow`, `RemoteTrigger`) |
+| `product-surface` | addressing a human UI, the account or the host product rather than the task (claude-code `EnterPlanMode`/`ExitPlanMode`, `SendUserMessage`/`Brief`, `ReportFindings`, `SendFeedback`, notifications, proposals, artifacts, …) |
+| `mcp-resources` | the engine's **own** built-ins about MCP: listing and reading a server's resources, refreshing the MCP tool list (claude-code `ListMcpResources(Tool)`, `ReadMcpResource(Tool)`, `ReadMcpResourceDir(Tool)`, `RefreshMcpTools`). A consumer's `mcp__*` tools are never in a group |
 
-> **0.9.12 widened the union.** A consumer that `switch`es exhaustively on `ToolGroup`
-> must add a `delegation` arm.
+Every built-in an adapter knows is classified by exact name: into one group, into the
+**core** (tools the run itself depends on — on claude-code task tracking, `ToolSearch` and
+`AskUserQuestion` — never gated), or into the adapter-suppressed list. On claude-code
+the skill tool and every shell alias (`TaskOutput`/`TaskStop` and their old spellings,
+`Monitor`, `REPL`) are `shell` members. A name the adapter does not know is blocked under
+any deny.
+
+The whole vocabulary of the installed version is exported as `ALL_TOOL_GROUPS`
+(`TOOL_GROUPS` stays as a deprecated alias of the same constant).
+
+> **The union keeps widening.** 0.9.12 added `delegation`; this release adds
+> `orchestration`, `product-surface` and `mcp-resources`. A consumer that `switch`es
+> exhaustively on `ToolGroup` must add an arm for each.
 
 Denying `delegation` closes the delegation surface directly instead of relying on
 deny-propagation into each spawned helper. Denying any *other* group leaves it intact, so a
@@ -1049,6 +1068,68 @@ rather than being silently dropped.
 
 Absent or `[]` denies nothing — no group is gated (claude-code still applies its always-on
 scheduling suppression, see *Rules worth knowing*).
+
+#### `keepToolGroups` — the upgrade-safe form
+
+`disallowedToolGroups` names what to take away, so it only ever covers the groups you knew
+about when you wrote it. When a later version adds a group, a run that denied "everything
+but reads" by listing groups silently keeps the new one. `keepToolGroups` names what to
+**keep** instead: the run denies every group of the installed `ALL_TOOL_GROUPS` that is not
+named in it — including any group a future version adds.
+
+```ts
+adapter.execute({
+  ...params,
+  keepToolGroups: ['file-read', 'web'], // everything else, present and future, is denied
+});
+```
+
+- `keepToolGroups: []` keeps **only the core** — every group is denied. Note the asymmetry:
+  `disallowedToolGroups: []` denies nothing.
+- It desugars into the deny and is **unioned** with `disallowedToolGroups` and the plan-mode
+  preset. **Deny wins**: a group that is both kept and denied is denied; `keepToolGroups`
+  never re-admits anything.
+- An unknown group string in it refuses the run with `AdapterToolPolicyError`, like in
+  `disallowedToolGroups`.
+- It is fail-closed like any deny: on codex, which refuses `shell` and `file-read`, a keep
+  list must name both or the run is refused.
+
+#### `subagentsExclusive` — only your own helpers
+
+With `delegation` kept, claude-code's spawning tool accepts the SDK's built-in agent types
+as well as your `subagents` definitions. `subagentsExclusive: true` closes that: a spawn
+whose agent type does not name one of your definitions exactly is refused at call time,
+before any helper starts (claude-code enforces it in its unconditional `PreToolUse` hook,
+which holds under `bypassPermissions` and over an `Agent` named in `autoApproveTools`).
+
+It refuses the run before dispatch with `AdapterToolPolicyError` (its `subagentsExclusive`
+field says why) when there are no `subagents` definitions (`'no-definitions'`), when the
+adapter cannot tell a definition from a built-in agent type (`'unsupported'` — every adapter
+but claude-code), or when the hook is not authoritative at the pinned SDK
+(`'hook-not-authoritative'`). It refuses rather than warns: a silently inert flag would be
+worse than none.
+
+#### claude-code: a capability deny also denies `orchestration`
+
+Agents started by `Workflow` or `RemoteTrigger` are not this run's helpers: the deny
+propagation into subagent definitions does not reach them, and neither does
+`subagentsExclusive`. Left callable, they would launder any deny. So on claude-code a deny
+of `shell`, `file-read`, `file-write`, `web` or `delegation`, or `subagentsExclusive: true`,
+**also denies `orchestration`**. `probeToolGating()` reports the added group as an extra
+record carrying `impliedBy` — the groups or the field (`'subagentsExclusive'`) that imply it:
+
+```ts
+probeToolGating('claude-code', ['web'], { subagentsExclusive: true });
+// [ { group: 'web', ... },
+//   { group: 'orchestration', enforceable: true, strength: 'soft', escapeSurfaces: [...],
+//     impliedBy: ['web', 'subagentsExclusive'] } ]
+```
+
+The optional third argument carries `subagentsExclusive`; the two-argument call is unchanged.
+With no capability group, no `delegation` and no `subagentsExclusive`, nothing implies the
+deny — request `orchestration` yourself if the run must not start agents of its own. On
+opencode `impliedBy: ['file-read']` marks the `delegation` deny a `file-read` deny implies.
+The implication is adapter-local: no other adapter has orchestration tools.
 
 #### Know before you dispatch
 
@@ -1073,12 +1154,18 @@ for (const r of probeToolGating('codex', ['shell', 'web'])) {
 A group with a documented escape surface is **never** reported `hard` — the probe reports
 `soft` and names the surface.
 
-| adapter | `shell` | `file-read` | `file-write` | `web` | `delegation` | mechanism |
-|---|---|---|---|---|---|---|
-| claude-code | soft | soft | soft | soft | soft | residual allow-list on `options.tools` + `disallowedTools` backstop |
-| codex | **refuses** | **refuses** | hard (coarse) | hard | **refuses** | `sandboxMode: 'read-only'` + the web-search toggle |
-| opencode | hard | hard | hard | hard | hard | server-side `permission` buckets with a `'*'` default |
-| gemini | soft | soft | soft | soft | soft | `excludeTools`, applied when the tool registry is built |
+| adapter | `shell` | `file-read` | `file-write` | `web` | `delegation` | `orchestration` | `product-surface` | `mcp-resources` | mechanism |
+|---|---|---|---|---|---|---|---|---|---|
+| claude-code | soft | soft | soft | soft | soft | soft | soft | soft | residual allow-list on `options.tools` + `disallowedTools` backstop |
+| codex | **refuses** | **refuses** | hard (coarse) | hard | soft¹ | soft¹ | soft¹ | soft¹ | `sandboxMode: 'read-only'` + the web-search toggle |
+| opencode | hard | hard | hard | hard | hard | soft¹ | soft¹ | soft¹ | server-side `permission` buckets with a `'*'` default |
+| gemini | soft | soft | soft | soft | soft | soft¹ | soft¹ | soft¹ | `excludeTools`, applied when the tool registry is built |
+
+¹ **Memberless.** The adapter has no tool in that group at its pinned SDK, so there is nothing
+to remove: the deny is **accepted** (it does not refuse the run) and reported `soft` with the
+escape surface `no member at this pin; a member added by a peer-SDK bump is not gated until
+the mapping names it`. Only a group that has members but no primitive (`refuses` above)
+refuses the run. A codex `delegation` deny used to refuse; it is now accepted this way.
 
 On gemini a `file-read` deny alone is still bypassable through the SDK's own
 `codebase_investigator` subagent — deny `delegation` too for a read boundary.
@@ -1090,6 +1177,10 @@ web stay available — plan mode must still be able to research, and `delegation
 available so it can hand that research to a helper) and inherits the
 fail-closed posture. Preset and explicit groups are **unioned**, so plan mode can be
 widened but never weakened. The exported constant is `PLAN_MODE_DENY_GROUPS`.
+
+On claude-code the preset's `shell` deny implies `orchestration` (see above). It does not
+deny `product-surface`: a plan-mode run keeps `ExitPlanMode` unless you deny
+`product-surface` yourself.
 
 #### Rules worth knowing
 
@@ -1108,6 +1199,11 @@ widened but never weakened. The exported constant is `PLAN_MODE_DENY_GROUPS`.
   The exported list is `CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS`. `Monitor` is not affected.
 - `disallowedToolGroups` is **immutable on resume** — and because plan mode is a preset over
   it, flipping `planMode` on resume is a violation through the same check.
+- `keepToolGroups` is immutable on resume too, compared as the set you passed (order and
+  duplicates do not matter). Its presence is part of the value: adding or dropping the field
+  on resume is a violation even when the resolved deny set is the same, and `[]` differs from
+  absent. `subagentsExclusive` is immutable, and while it is `true` so is the set of
+  `subagents` names. Implied groups (`impliedBy`) are never compared.
 
 ### Path scoping — `allowedPaths` / `disallowedPaths`
 
@@ -1123,6 +1219,16 @@ servers you pass in `mcpServers`: no strength, soft or hard, withholds a server 
 and its file reach is not bounded by the scope. On claude-code under soft scope every
 supplied server stays callable. To keep files out of a server's reach, do not pass the
 server.
+
+**Orchestration is outside the scope too.** Path-scope gates no orchestration tool. Where
+one is callable — pre-approved through `autoApproveTools` under the soft gate, or offered
+under the hard gate, which bounds the filesystem rather than the tool set — the agents it
+launches run outside the subagent propagation that carries the parent's allow/deny rules to
+a subagent, so the filesystem ceiling does not reach them. On claude-code with no
+pre-approval the soft gate withholds orchestration tools as it withholds shell and web. If
+the ceiling must hold for every agent the run can start, deny `orchestration`
+(`disallowedToolGroups: ['orchestration']`); on claude-code a `shell`, `file-read`,
+`file-write` or `web` deny implies it.
 
 <!-- anchor: xnf2ezp3 -->
 ### Architecture-specific config
