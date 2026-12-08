@@ -271,6 +271,49 @@ describe('claude-code path scoping', () => {
       const allow = allowRules();
       expect(allow).toContain('mcp__a__*');
       expect(allow.some((r) => r.startsWith('Read('))).toBe(false);
+      // Only the file-read group is gone: the file-write rules stay.
+      expect(allow).toContain('Edit(/work/**)');
+      expect(allow).toContain('Write(/work/a/**)');
+    });
+
+    // M18 × M15: the deny is applied last and is never re-widened — neither by a
+    // path-scope allow rule nor by `autoApproveTools` — and an MCP filesystem
+    // server stays fully usable under a file-read + file-write deny.
+    it('file-read + file-write deny: no file rule, MCP rule kept, deny on tools/disallowedTools only', async () => {
+      const ClaudeCodeAdapter = await importAdapter();
+      await collectEvents(
+        new ClaudeCodeAdapter().execute(
+          createTestParams({
+            cwd: '/work',
+            allowedPaths: ['/work/a'],
+            disallowedToolGroups: ['file-read', 'file-write'],
+            mcpServers: { fs: stdio('fs') },
+            autoApproveTools: ['Read', 'Write', 'Edit', 'mcp__fs__read_file'],
+          }),
+        ),
+      );
+      expect(capturedOptions?.permissionMode).toBe('dontAsk');
+      // The MCP filesystem server is registered and pre-approved; no file built-in
+      // gets an allow rule, and the MCP rule names no built-in.
+      expect(Object.keys((capturedOptions?.mcpServers as Record<string, unknown>) ?? {})).toEqual(['fs']);
+      expect(allowRules()).toEqual(['mcp__fs__*']);
+
+      // The deny rides `options.tools` + `options.disallowedTools`, never the
+      // settings permission rules.
+      const tools = capturedOptions?.tools as string[];
+      const disallowed = capturedOptions?.disallowedTools as string[];
+      for (const t of ['Read', 'Grep', 'Glob', 'Edit', 'Write', 'MultiEdit']) {
+        expect(tools).not.toContain(t);
+        expect(disallowed).toContain(t);
+      }
+      expect(disallowed.some((t) => t.startsWith('mcp__'))).toBe(false);
+      const deny =
+        (capturedOptions?.settings as { permissions?: { deny?: string[] } } | undefined)?.permissions?.deny ??
+        [];
+      expect(deny).toEqual([]);
+
+      // autoApproveTools cannot re-widen the deny; the MCP tool passes through.
+      expect(capturedOptions?.allowedTools).toEqual(['mcp__fs__read_file']);
     });
 
     it('a server keyed `workspace` is not registered, warns once, and gets no rule', async () => {

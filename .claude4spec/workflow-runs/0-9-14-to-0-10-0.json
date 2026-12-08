@@ -301,13 +301,17 @@
             {
               "id": "u3-p1",
               "scope": "fsRules filtering by denied group, deny ordering on options.tools/disallowedTools, and the file-read-deny-keeps-MCP-rules unit test.",
-              "status": "pending"
+              "status": "done"
             }
           ],
-          "status": "pending",
-          "round": 0,
-          "baseSha": null,
-          "result": null,
+          "status": "committed",
+          "round": 1,
+          "baseSha": "741b4ca2099b0b3670236e294b21b9584c5619dd",
+          "result": {
+            "status": "finished",
+            "summary": "Weryfikacja: kod claude-code jest zgodny z M18/M15 0.10.0 — reguły MCP to mcp__<klucz>__* (bez built-inów), deny M18 jedzie na options.tools/disallowedTools, fsRules pomijają Read przy file-read i Edit/Write przy file-write, autoApproveTools jest filtrowane przez disallowedTools. Bez zmian w kodzie produkcyjnym; rozszerzono test 'file-read deny keeps the MCP rules' i dodano test file-read+file-write deny (serwer MCP fs zarejestrowany i dozwolony, brak reguł plikowych, brak deny w settings, autoApproveTools nie poszerza deny). typecheck zielony.",
+            "deviations": []
+          },
           "findings": []
         },
         {
