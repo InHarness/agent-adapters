@@ -154,6 +154,71 @@ describe('resolveDeniedGroups', () => {
   });
 });
 
+describe('resolveDeniedGroups — keepToolGroups', () => {
+  // ac-with-keeptoolgroups-set-every-group-o
+  it('denies every group of ALL_TOOL_GROUPS not named in keepToolGroups', () => {
+    const resolved = resolveDeniedGroups({ keepToolGroups: ['file-read', 'web'] });
+    expect(resolved).toEqual({
+      groups: ALL_TOOL_GROUPS.filter((g) => g !== 'file-read' && g !== 'web'),
+      unknown: [],
+      requested: true,
+    });
+  });
+
+  it('denies every group for keepToolGroups: [] — the empty-array asymmetry', () => {
+    expect(resolveDeniedGroups({ keepToolGroups: [] })).toEqual({
+      groups: [...ALL_TOOL_GROUPS],
+      unknown: [],
+      requested: true,
+    });
+    // …while an empty disallowedToolGroups stays a no-op.
+    expect(resolveDeniedGroups({ disallowedToolGroups: [] }).requested).toBe(false);
+  });
+
+  it('denies nothing when every group is kept, but still counts as a request', () => {
+    expect(resolveDeniedGroups({ keepToolGroups: [...ALL_TOOL_GROUPS] })).toEqual({
+      groups: [],
+      unknown: [],
+      requested: true,
+    });
+  });
+
+  // ac-a-group-named-in-both-keeptoolgroups
+  it('denies a group named in both keepToolGroups and disallowedToolGroups', () => {
+    const { groups } = resolveDeniedGroups({
+      keepToolGroups: ['shell', 'file-read'],
+      disallowedToolGroups: ['shell'],
+    });
+    expect(groups).toContain('shell');
+    expect(groups).not.toContain('file-read');
+  });
+
+  it('cannot re-admit a preset group', () => {
+    const { groups } = resolveDeniedGroups({ planMode: true, keepToolGroups: [...ALL_TOOL_GROUPS] });
+    expect(groups).toEqual(['shell', 'file-write']);
+  });
+
+  it('collapses duplicates and ignores order in keepToolGroups', () => {
+    const a = resolveDeniedGroups({ keepToolGroups: ['web', 'shell', 'web'] });
+    const b = resolveDeniedGroups({ keepToolGroups: ['shell', 'web'] });
+    expect(a).toEqual(b);
+    expect(a.groups).toHaveLength(ALL_TOOL_GROUPS.length - 2);
+  });
+
+  it('collects an unknown string in keepToolGroups instead of dropping it', () => {
+    const { unknown } = resolveDeniedGroups({ keepToolGroups: ['web', 'netwrok' as ToolGroup] });
+    expect(unknown).toEqual(['netwrok']);
+  });
+
+  it('reports unknown strings from both fields, each once', () => {
+    const { unknown } = resolveDeniedGroups({
+      disallowedToolGroups: ['sehll' as ToolGroup],
+      keepToolGroups: ['sehll' as ToolGroup, 'webb' as ToolGroup],
+    });
+    expect(unknown).toEqual(['sehll', 'webb']);
+  });
+});
+
 describe('probeToolGating', () => {
   it('returns one record per requested group', () => {
     const out = probeToolGating('claude-code', ['shell', 'web']);
@@ -291,6 +356,33 @@ describe('checkToolPolicy (the pre-dispatch gate)', () => {
   it('lets planMode through on the adapters that can enforce it', () => {
     for (const arch of ['claude-code', 'opencode', 'gemini']) {
       expect(checkToolPolicy(arch, { planMode: true })).toBeUndefined();
+    }
+  });
+
+  // ac-an-unknown-group-string-in-keeptoolgr
+  it('refuses an unknown group string in keepToolGroups', () => {
+    for (const arch of ADAPTERS) {
+      const err = checkToolPolicy(arch, {
+        keepToolGroups: [...ALL_TOOL_GROUPS, 'netwrok' as ToolGroup],
+      });
+      expect(err, arch).toBeInstanceOf(AdapterToolPolicyError);
+      expect(err!.unknownGroups, arch).toEqual(['netwrok']);
+    }
+  });
+
+  it('gates the keepToolGroups complement: codex refuses a keep-list without shell and file-read', () => {
+    const err = checkToolPolicy('codex', { keepToolGroups: ['web'] });
+    expect(err).toBeInstanceOf(AdapterToolPolicyError);
+    expect(err!.unenforceable).toEqual(['shell', 'file-read']);
+  });
+
+  it('lets a codex keep-list through when it keeps shell and file-read', () => {
+    expect(checkToolPolicy('codex', { keepToolGroups: ['shell', 'file-read'] })).toBeUndefined();
+  });
+
+  it('lets keepToolGroups: [] through on adapters that can enforce every group', () => {
+    for (const arch of ['claude-code', 'opencode', 'gemini']) {
+      expect(checkToolPolicy(arch, { keepToolGroups: [] }), arch).toBeUndefined();
     }
   });
 

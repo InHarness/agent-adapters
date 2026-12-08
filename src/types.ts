@@ -741,6 +741,33 @@ export interface RuntimeExecuteParams<A extends Architecture = Architecture> {
   disallowedToolGroups?: ToolGroup[];
 
   /**
+   * The allow-shaped input to M18: the classes of built-in capability this run
+   * KEEPS. Every other group of the running library version's `ALL_TOOL_GROUPS`
+   * is denied — the field desugars into a deny set, so the contract stays
+   * deny-shaped.
+   *
+   * - **Upgrade safety.** The complement is taken against the `ALL_TOOL_GROUPS`
+   *   of the library version that RUNS, so a group added by a later version is
+   *   denied for every consumer of this field. A consumer using only
+   *   {@link disallowedToolGroups} keeps the widening risk: a group it never
+   *   named stays allowed after an upgrade.
+   * - **Empty-array asymmetry.** `disallowedToolGroups: []` is a no-op;
+   *   `keepToolGroups: []` is NOT — it keeps nothing, denying every group and
+   *   leaving only the core (task tracking, deferred-tool search, the user-input
+   *   request). Absent → no effect.
+   * - **Deny wins.** A group named both here and in
+   *   {@link disallowedToolGroups}, or in a preset such as {@link planMode}, is
+   *   denied: this field can never re-admit a denied or preset group.
+   * - **Validation.** An unknown group string refuses the run before dispatch
+   *   with {@link AdapterToolPolicyError}, exactly like one in
+   *   {@link disallowedToolGroups}; duplicates collapse; order is insignificant.
+   *   The resolved deny set goes through the same fail-closed gate, so keeping
+   *   too little on an adapter that cannot enforce the rest refuses the run.
+   * - **Immutable on resume**, like {@link disallowedToolGroups}.
+   */
+  keepToolGroups?: ToolGroup[];
+
+  /**
    * Names of builtin MCP servers to instantiate.
    * Consumer (e.g. InHarness CLI) should resolve these into concrete `mcpServers`
    * entries before calling the adapter. Adapters do not read this field directly.

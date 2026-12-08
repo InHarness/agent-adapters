@@ -329,35 +329,69 @@ function isToolGroup(value: unknown): value is ToolGroup {
 
 /** What {@link resolveDeniedGroups} computed for a run. */
 export interface ResolvedToolGroups {
-  /** Preset-derived ∪ explicitly requested, deduplicated, in `ALL_TOOL_GROUPS` order. */
+  /**
+   * Preset-derived ∪ explicitly requested ∪ the complement of `keepToolGroups`,
+   * deduplicated, in `ALL_TOOL_GROUPS` order.
+   */
   groups: ToolGroup[];
   /** Entries that are not a known group. Non-empty ⇒ the run is refused. */
   unknown: string[];
-  /** The consumer asked for gating (via the field or the plan-mode preset). */
+  /**
+   * The consumer asked for gating: a non-empty `disallowedToolGroups`, the
+   * plan-mode preset, or `keepToolGroups` present at all — even `[]`.
+   */
   requested: boolean;
 }
 
 /**
- * Union the plan-mode preset with the explicitly requested groups.
+ * Resolve the run's deny set: the plan-mode preset ∪ `disallowedToolGroups` ∪
+ * — when `keepToolGroups` is present — every group of `ALL_TOOL_GROUPS` not
+ * named in it.
  *
  * Deny-only and ADDITIVE: a preset can never be weakened by omitting its groups
- * from `disallowedToolGroups`. Duplicates collapse and order is insignificant —
- * naming the same group twice applies it once.
+ * from `disallowedToolGroups`, and DENY WINS — a group both kept and denied (by
+ * the field or a preset) is denied; `keepToolGroups` never re-admits anything.
+ * Duplicates collapse and order is insignificant — naming the same group twice
+ * applies it once. An unknown string in EITHER field lands in `unknown`, which
+ * refuses the run.
  *
- * Absent field or `[]` with no preset → today's behaviour byte for byte.
+ * The complement is taken against THIS library version's `ALL_TOOL_GROUPS`, so
+ * a group added by a later version is denied for every `keepToolGroups`
+ * consumer. Empty-array asymmetry: `disallowedToolGroups: []` is a no-op,
+ * `keepToolGroups: []` denies every group.
+ *
+ * Both fields absent, or `[]` deny with no preset and no keep → today's
+ * behaviour byte for byte.
  */
 export function resolveDeniedGroups(
-  params: Pick<RuntimeExecuteParams, 'disallowedToolGroups' | 'planMode'>,
+  params: Pick<RuntimeExecuteParams, 'disallowedToolGroups' | 'keepToolGroups' | 'planMode'>,
 ): ResolvedToolGroups {
   const explicit = params.disallowedToolGroups ?? [];
   const preset = params.planMode ? PLAN_MODE_DENY_GROUPS : [];
-  const requested = explicit.length > 0 || preset.length > 0;
+  const keep = params.keepToolGroups;
+  const requested = explicit.length > 0 || preset.length > 0 || keep !== undefined;
 
   const seen = new Set<ToolGroup>();
   const unknown: string[] = [];
+  const noteUnknown = (entry: unknown): void => {
+    if (!unknown.includes(String(entry))) unknown.push(String(entry));
+  };
   for (const entry of [...preset, ...explicit]) {
     if (isToolGroup(entry)) seen.add(entry);
-    else if (!unknown.includes(String(entry))) unknown.push(String(entry));
+    else noteUnknown(entry);
+  }
+
+  if (keep !== undefined) {
+    const kept = new Set<ToolGroup>();
+    for (const entry of keep) {
+      if (isToolGroup(entry)) kept.add(entry);
+      else noteUnknown(entry);
+    }
+    // Complement against the running version's vocabulary. A kept group that is
+    // also denied above stays in `seen` — deny wins.
+    for (const group of ALL_TOOL_GROUPS) {
+      if (!kept.has(group)) seen.add(group);
+    }
   }
 
   // Stable `ALL_TOOL_GROUPS` order so the resolved set is comparable by value —
@@ -413,7 +447,7 @@ export function probeToolGating(
  */
 export function checkToolPolicy(
   architecture: string,
-  params: Pick<RuntimeExecuteParams, 'disallowedToolGroups' | 'planMode'>,
+  params: Pick<RuntimeExecuteParams, 'disallowedToolGroups' | 'keepToolGroups' | 'planMode'>,
 ): AdapterToolPolicyError | undefined {
   const { groups, unknown, requested } = resolveDeniedGroups(params);
   if (!requested) return undefined;
