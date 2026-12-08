@@ -147,7 +147,9 @@ describe('claude-code subagent definitions', () => {
       ),
     );
 
-    const residual = buildClaudeCodeToolPolicy(['shell'])!;
+    // A `shell` deny implies `orchestration` on claude-code (A01/M18), so the run's
+    // effective set — the one the definition inherits — carries both.
+    const residual = buildClaudeCodeToolPolicy(['shell', 'orchestration'])!;
     const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
     expect(agents.helper.tools).toEqual(residual.allow);
     expect(agents.helper.tools).not.toContain('Bash');

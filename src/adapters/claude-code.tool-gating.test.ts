@@ -14,6 +14,8 @@ import { createTestParams } from '../testing/helpers.js';
 import { AdapterToolPolicyError } from '../types.js';
 import type { UnifiedEvent } from '../types.js';
 import { CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS as SUPPRESSED } from './claude-code.js';
+import { ALL_TOOL_GROUPS } from '../tool-groups.js';
+import type { ToolGroup } from '../tool-groups.js';
 
 let capturedOptions: Record<string, unknown> | null = null;
 let queryCalls = 0;
@@ -261,14 +263,172 @@ describe('claude-code tool gating — the delegation group (0.9.12)', () => {
     expect(capturedOptions?.tools).toEqual(expect.arrayContaining(['TaskOutput', 'TaskStop']));
   });
 
-  it('keeps every known built-in with no denied capability in the residual allow-list', async () => {
+  it('keeps every known built-in outside the denied and the implied groups in the residual allow-list', async () => {
+    // Rewritten for 0.15.0: "no capability of a denied group ⇒ kept" is retired — on
+    // claude-code a `web` deny also implies `orchestration` (M18/A01). What stays is
+    // that nothing OUTSIDE the denied and implied groups is lost: core, every other
+    // group, every alias.
     const { claudeCodeKnownBuiltins, CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
     await run({ disallowedToolGroups: ['web'] });
     const tools = new Set(capturedOptions?.tools as string[]);
     // The harness scheduling tools are known but hard-suppressed on every run (A01).
-    const excluded = new Set([...CLAUDE_CODE_TOOL_GROUPS.web, ...SUPPRESSED]);
+    const excluded = new Set([...CLAUDE_CODE_TOOL_GROUPS.web, ...CLAUDE_CODE_TOOL_GROUPS.orchestration, ...SUPPRESSED]);
     const missing = claudeCodeKnownBuiltins().filter((t) => !excluded.has(t) && !tools.has(t));
     expect(missing).toEqual([]);
+  });
+
+  // AC `ac-the-delegation-tools-are-present-in-t`.
+  it('keeps the delegation tools whenever a group is denied and `delegation` is not among them', async () => {
+    const { buildClaudeCodeToolPolicy, CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
+    const others = ALL_TOOL_GROUPS.filter((g) => g !== 'delegation');
+    const cases: ToolGroup[][] = [...others.map((g) => [g]), others];
+    for (const groups of cases) {
+      const allow = buildClaudeCodeToolPolicy(groups)!.allow;
+      expect(allow, groups.join(',')).toEqual(expect.arrayContaining(CLAUDE_CODE_TOOL_GROUPS.delegation));
+    }
+    expect(CLAUDE_CODE_TOOL_GROUPS.delegation).toEqual(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers']);
+  });
+});
+
+// A01 "Tool inventory classification" (0.15.0): every built-in is a group member,
+// `core` or adapter-suppressed.
+describe('claude-code tool gating — the eight-group classification', () => {
+  // AC `ac-on-claude-code-with-every-group-denie`.
+  it('with every group denied offers exactly the seven core identifiers', async () => {
+    const { CLAUDE_CODE_CORE_TOOLS } = await import('./claude-code.js');
+    const CORE = ['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'ToolSearch', 'AskUserQuestion'];
+    expect([...CLAUDE_CODE_CORE_TOOLS].sort()).toEqual([...CORE].sort());
+    await run({ disallowedToolGroups: [...ALL_TOOL_GROUPS] });
+    expect([...(capturedOptions?.tools as string[])].sort()).toEqual([...CORE].sort());
+  });
+
+  // AC `ac-on-claude-code-denying-product-surfac`.
+  it('denying `product-surface` leaves ExitPlanMode absent from the tools offered', async () => {
+    await run({ disallowedToolGroups: ['product-surface'] });
+    const tools = capturedOptions?.tools as string[];
+    expect(tools).not.toContain('ExitPlanMode');
+    expect(tools).not.toContain('EnterPlanMode');
+    expect(capturedOptions?.disallowedTools).toEqual(expect.arrayContaining(['ExitPlanMode', 'SendUserMessage', 'Brief']));
+    // No capability group is touched: the run can still read, write, run and delegate.
+    expect(tools).toEqual(expect.arrayContaining(['Read', 'Write', 'Bash', 'Agent', 'ReadMcpResource']));
+  });
+
+  it('a capability deny keeps product-surface — planMode still offers ExitPlanMode', async () => {
+    await run({ planMode: true });
+    expect(capturedOptions?.tools as string[]).toEqual(expect.arrayContaining(['ExitPlanMode', 'EnterPlanMode']));
+  });
+
+  // AC `ac-on-claude-code-denying-mcp-resources`.
+  it('denying `mcp-resources` leaves ReadMcpResource absent under both spellings', async () => {
+    await run({ disallowedToolGroups: ['mcp-resources'] });
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    for (const t of ['ReadMcpResource', 'ReadMcpResourceTool']) {
+      expect(tools).not.toContain(t);
+      expect(deny).toContain(t);
+    }
+    for (const t of ['ListMcpResources', 'ListMcpResourcesTool', 'ReadMcpResourceDir', 'ReadMcpResourceDirTool', 'RefreshMcpTools']) {
+      expect(tools).not.toContain(t);
+    }
+  });
+
+  it('moves Workflow and RemoteTrigger out of `delegation` into `orchestration`', async () => {
+    await run({ disallowedToolGroups: ['orchestration'] });
+    const tools = capturedOptions?.tools as string[];
+    expect(tools).not.toContain('Workflow');
+    expect(tools).not.toContain('RemoteTrigger');
+    expect(tools).toEqual(expect.arrayContaining(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers']));
+  });
+
+  it('classifies Skill as a `shell` member — no special case', async () => {
+    const { CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
+    expect(CLAUDE_CODE_TOOL_GROUPS.shell).toContain('Skill');
+    for (const g of ALL_TOOL_GROUPS.filter((x) => x !== 'shell')) {
+      expect(CLAUDE_CODE_TOOL_GROUPS[g], g).not.toContain('Skill');
+    }
+  });
+
+  it('classifies every known name exactly once — 52 identifiers plus 12 aliases, 64 names', async () => {
+    const { claudeCodeKnownBuiltins, CLAUDE_CODE_TOOL_GROUPS, CLAUDE_CODE_CORE_TOOLS } = await import('./claude-code.js');
+    const all = claudeCodeKnownBuiltins();
+    expect(new Set(all).size).toBe(all.length);
+    expect(all).toHaveLength(64);
+    expect(CLAUDE_CODE_CORE_TOOLS).toHaveLength(7);
+    expect(SUPPRESSED).toHaveLength(4);
+    // Names per group, aliases included (A01 counts identifiers: 6/4/6/2/3/2/14/4).
+    const sizes = Object.fromEntries(ALL_TOOL_GROUPS.map((g) => [g, CLAUDE_CODE_TOOL_GROUPS[g].length]));
+    expect(sizes).toEqual({
+      shell: 12,
+      'file-read': 4,
+      'file-write': 6,
+      web: 2,
+      delegation: 5,
+      orchestration: 2,
+      'product-surface': 15,
+      'mcp-resources': 7,
+    });
+    // Exactly the eight vocabulary groups, no more.
+    expect(Object.keys(CLAUDE_CODE_TOOL_GROUPS).sort()).toEqual([...ALL_TOOL_GROUPS].sort());
+  });
+
+  it('blocks an unknown built-in under any single deny', async () => {
+    const { buildClaudeCodeToolPolicy } = await import('./claude-code.js');
+    for (const g of ALL_TOOL_GROUPS) {
+      expect(buildClaudeCodeToolPolicy([g])!.allow, g).not.toContain('SomeFutureBuiltin');
+    }
+  });
+
+  it('returns no policy when nothing is denied', async () => {
+    const { buildClaudeCodeToolPolicy } = await import('./claude-code.js');
+    expect(buildClaudeCodeToolPolicy([])).toBeUndefined();
+  });
+
+  // AC `ac-on-claude-code-denying-only-web-leave`.
+  it('denying only `web` leaves Workflow absent — the implied `orchestration` deny', async () => {
+    await run({ disallowedToolGroups: ['web'] });
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    for (const t of ['Workflow', 'RemoteTrigger']) {
+      expect(tools).not.toContain(t);
+      expect(deny).toContain(t);
+    }
+    // Delegation is untouched: the run still spawns and continues helpers.
+    expect(tools).toEqual(expect.arrayContaining(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers']));
+  });
+
+  it('implies `orchestration` from each capability group and from `delegation`, never from the others', async () => {
+    for (const g of ['shell', 'file-read', 'file-write', 'web', 'delegation'] as const) {
+      await run({ disallowedToolGroups: [g] });
+      expect(capturedOptions?.tools as string[], g).not.toContain('Workflow');
+    }
+    for (const g of ['product-surface', 'mcp-resources'] as const) {
+      await run({ disallowedToolGroups: [g] });
+      expect(capturedOptions?.tools as string[], g).toEqual(expect.arrayContaining(['Workflow', 'RemoteTrigger']));
+    }
+  });
+
+  it('the plan-mode preset implies `orchestration` but keeps the product tools', async () => {
+    await run({ planMode: true });
+    const tools = capturedOptions?.tools as string[];
+    expect(tools).not.toContain('Workflow');
+    expect(tools).not.toContain('RemoteTrigger');
+    expect(tools).toEqual(expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode', 'SendUserMessage']));
+  });
+
+  it('carries the implied `orchestration` deny into every subagent definition', async () => {
+    await run({
+      disallowedToolGroups: ['web'],
+      subagents: [
+        { name: 'pinned', description: 'd', prompt: 'p', tools: ['Read', 'Workflow'] },
+        { name: 'inherits', description: 'd', prompt: 'p' },
+      ],
+    });
+    const agents = capturedOptions?.agents as Record<string, { tools?: string[]; disallowedTools?: string[] }>;
+    expect(agents.pinned.tools).toEqual(['Read']);
+    expect(agents.inherits.tools).not.toContain('Workflow');
+    for (const a of Object.values(agents)) {
+      expect(a.disallowedTools).toEqual(expect.arrayContaining(['Workflow', 'RemoteTrigger']));
+    }
   });
 });
 
@@ -306,7 +466,7 @@ describe('claude-code built-in inventory — drift guard against the pinned SDK'
     const unknown = schemaNames
       .map((n) => (n in TOOL_NAME ? TOOL_NAME[n] : n))
       .filter((n): n is string => n !== null && !known.has(n));
-    expect(unknown, 'add these to CLAUDE_CODE_TOOL_GROUPS or CLAUDE_CODE_UNGATED_BUILTINS').toEqual([]);
+    expect(unknown, 'add these to CLAUDE_CODE_TOOL_GROUPS or CLAUDE_CODE_CORE_TOOLS').toEqual([]);
   });
 
   it('assigns every known built-in to at most one place', async () => {

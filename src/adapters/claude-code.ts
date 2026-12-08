@@ -49,6 +49,7 @@ import { probePathScope, getClaudeSandboxConfig } from '../path-scope.js';
 import {
   checkToolPolicy,
   resolveDeniedGroups,
+  probeToolGating,
   isPorousCombination,
   porousCombinationWarning,
 } from '../tool-groups.js';
@@ -172,10 +173,17 @@ const TASK_NON_TODO_INPUT_KEYS = new Set([
  * `Task`→`Agent`, `KillShell`/`KillBash`→`TaskStop`,
  * `BashOutput`/`AgentOutput`/`BashOutputTool`/`AgentOutputTool`→`TaskOutput`,
  * `ListPeers`→`ListAgents`, `Brief`→`SendUserMessage`, and the MCP-resource
- * `…Tool` spellings). Audit this table, and CLAUDE_CODE_UNGATED_BUILTINS /
+ * `…Tool` spellings). Audit this table, and CLAUDE_CODE_CORE_TOOLS /
  * CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS below, on every pin bump — the inventory is maintained by hand, and the unit guard in
  * claude-code.tool-gating.test.ts fails when the SDK's published tool-input
  * schemas name a tool this inventory does not know.
+ *
+ * The three lists together are A01's "Tool inventory classification" table:
+ * 52 identifiers plus 12 aliases, 64 names — 41 in groups (`shell` 6,
+ * `file-read` 4, `file-write` 6, `web` 2, `delegation` 3, `orchestration` 2,
+ * `product-surface` 14, `mcp-resources` 4, counted as identifiers), 7 core and
+ * 4 adapter-suppressed. A name in none of them is unknown and is blocked under
+ * any deny.
  */
 export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // A background-process inspection tool IS shell — it reads the output of an
@@ -183,6 +191,9 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // subagents alike, so a `shell` deny also takes away reading a subagent's task
   // output; a run that wants delegation without shell accepts that. `Monitor`
   // streams a shell command's output; `REPL` is general-purpose code execution.
+  // `Skill` is a shell member too (M05): a skill routinely tells the model to run
+  // commands, so leaving it under a `shell` deny would reopen the group through
+  // the front door — and a deny of any other group leaves it untouched.
   shell: [
     'Bash',
     'TaskOutput',
@@ -195,6 +206,7 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
     'KillShell',
     'Monitor',
     'REPL',
+    'Skill',
   ],
   'file-read': ['Read', 'Grep', 'Glob', 'NotebookRead'],
   // `save_memory`-equivalent persistence counts as a write; so does creating or
@@ -203,21 +215,55 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   web: ['WebFetch', 'WebSearch'],
   // Spawning (`Agent`, legacy `Task` — the system:init list still says 'Task'),
   // continuing (`SendMessage`) and enumerating (`ListAgents`, alias `ListPeers`)
-  // a helper, plus the tools that start agent work of their own (`Workflow`
-  // orchestrates subagents, `RemoteTrigger` starts a remote agent run).
+  // a helper of THIS run.
   // `SendMessage`/`ListAgents` are DEFERRED — reachable only through the
   // `ToolSearch` discovery gate, listed in no published SDK catalog — so they
   // must be named here explicitly: an inventory derived from what the SDK
   // advertises would omit them and strand every subagent the run spawned.
-  delegation: ['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers', 'Workflow', 'RemoteTrigger'],
-  // Interim: the M18 0.15.0 vocabulary widening lands before this adapter's
-  // inventory is reclassified. Until then the orchestration tools stay in
-  // `delegation` (so a delegation deny still removes them) and the
-  // product-surface / MCP-resource built-ins stay in
-  // CLAUDE_CODE_UNGATED_BUILTINS.
-  orchestration: [],
-  'product-surface': [],
-  'mcp-resources': [],
+  delegation: ['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers'],
+  // Tools that launch agent work of their own, outside this run's helpers:
+  // `Workflow` orchestrates subagents, `RemoteTrigger` starts a remote agent run.
+  // Neither M06 deny-propagation nor `subagentsExclusive` reaches what they
+  // launch, which is why this adapter implies an `orchestration` deny from the
+  // capability groups, `delegation` and `subagentsExclusive` (M18, A01).
+  orchestration: ['Workflow', 'RemoteTrigger'],
+  // Tools addressing a human UI, the account or the host product rather than the
+  // task: plan-mode transitions, user messaging, review/feedback/design surfaces,
+  // onboarding, notifications, proposals and artifacts. No capability group
+  // implies this one — a plan-mode run keeps `ExitPlanMode` unless
+  // `product-surface` itself is denied.
+  'product-surface': [
+    'EnterPlanMode',
+    'ExitPlanMode',
+    'SendUserMessage',
+    'Brief',
+    'ReportFindings',
+    'SendFeedback',
+    'ClaudeDesign',
+    // Exposed at system:init on 0.3.263 but absent from sdk-tools.d.ts — found by
+    // the `sdk-surface-probe` e2e scenario, the only thing that can see such names.
+    'DesignSync',
+    'Projects',
+    'ShowOnboardingRolePicker',
+    'ReadNotifications',
+    'ProposeSkills',
+    'ProposeGoal',
+    'Artifact',
+    'PushNotification',
+  ],
+  // The engine's OWN built-ins about MCP (M04): listing a server's resources,
+  // reading a resource or a resource directory, refreshing the MCP tool list.
+  // They carry no server prefix, so they are built-ins, not consumer MCP tools —
+  // a consumer's `mcp__*` tools are never gated by group. Every spelling listed.
+  'mcp-resources': [
+    'ListMcpResourcesTool',
+    'ListMcpResources',
+    'ReadMcpResourceTool',
+    'ReadMcpResource',
+    'ReadMcpResourceDirTool',
+    'ReadMcpResourceDir',
+    'RefreshMcpTools',
+  ],
 };
 
 /**
@@ -284,65 +330,35 @@ function effectiveDeny(...lists: readonly (readonly string[] | undefined)[]): st
 }
 
 /**
- * Built-ins that carry no capability of any gated group and stay available
- * whatever is denied: task tracking, tool discovery, asking the user, plan-mode
- * transitions, MCP-resource access (MCP is never gated by group),
- * and host-surface tools. Fail-closed applies to the UNKNOWN, not to the
- * unclassified: a deny removes a capability class, never an unrelated tool that
- * happened to share a construction pass — denying `file-write` must not cost
- * the run its ability to plan.
- *
- * `Skill` is NOT here — it is conditional. A skill routinely instructs the model
- * to run shell commands, so leaving the tool available under a `shell` deny
- * reopens the group through the front door; it is dropped in that one case and
- * kept otherwise (without it, inline skills materialized as a local plugin can
- * never be opened — the SDK reports "No such tool available: Skill").
- *
- * `ToolSearch` is the discovery gate through which the model loads deferred
- * built-ins (`SendMessage`, `ListAgents`, the TaskCreate/TaskUpdate family).
+ * The `core` built-ins (M18 L1, A01 classification table): kept under every
+ * deny, because the run itself depends on them — task tracking, the
+ * `ToolSearch` discovery gate through which the model loads deferred built-ins
+ * (`SendMessage`, `ListAgents`, the TaskCreate/TaskUpdate family), and asking
+ * the user. Exactly seven names; every other known built-in is in a group or
+ * adapter-suppressed. Fail-closed applies to the UNKNOWN: a name in none of the
+ * lists is never on the residual allow-list.
  */
-export const CLAUDE_CODE_UNGATED_BUILTINS: string[] = [
+export const CLAUDE_CODE_CORE_TOOLS: string[] = [
   ...CLAUDE_CODE_TASK_TRACKING_TOOLS,
   'ToolSearch',
   'AskUserQuestion',
-  'EnterPlanMode',
-  'ExitPlanMode',
-  'ListMcpResourcesTool',
-  'ListMcpResources',
-  'ReadMcpResourceTool',
-  'ReadMcpResource',
-  'ReadMcpResourceDirTool',
-  'ReadMcpResourceDir',
-  'RefreshMcpTools',
-  'SendUserMessage',
-  'Brief',
-  'ReportFindings',
-  'SendFeedback',
-  'ClaudeDesign',
-  'Projects',
-  'ShowOnboardingRolePicker',
-  'ReadNotifications',
-  'ProposeSkills',
-  'ProposeGoal',
-  'Artifact',
-  'PushNotification',
-  // Exposed at system:init on 0.3.263 but absent from sdk-tools.d.ts — found by the
-  // `sdk-surface-probe` e2e scenario, which is the only thing that can see such names.
-  'DesignSync',
 ];
 
 /** Every built-in this library knows about. */
 export function claudeCodeKnownBuiltins(): string[] {
   return [
-    ...CLAUDE_CODE_UNGATED_BUILTINS,
+    ...CLAUDE_CODE_CORE_TOOLS,
     ...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
-    'Skill',
     ...Object.values(CLAUDE_CODE_TOOL_GROUPS).flat(),
   ];
 }
 
 /**
  * The residual allow-list + its deny backstop for a set of denied groups.
+ *
+ * Takes the EFFECTIVE deny set as given — it adds no implication of its own.
+ * `runSession` passes the resolved groups plus the implied `orchestration`
+ * (A01/M18 L2), and every subagent definition is narrowed against the result.
  *
  * Returns `undefined` when nothing is denied — the caller then leaves
  * `options.tools` unset (the SDK default catalogue). `options.disallowedTools`
@@ -356,11 +372,9 @@ export function buildClaudeCodeToolPolicy(
   if (deniedGroups.length === 0) return undefined;
   const denied = new Set(deniedGroups);
 
-  const deny = deniedGroups.flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]);
+  const deny = [...denied].flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]);
   const allow = [
-    ...CLAUDE_CODE_UNGATED_BUILTINS,
-    // A skill is a shell-shaped instruction channel; suppress it with the shell.
-    ...(denied.has('shell') ? [] : ['Skill']),
+    ...CLAUDE_CODE_CORE_TOOLS,
     ...(Object.keys(CLAUDE_CODE_TOOL_GROUPS) as ToolGroup[])
       .filter((g) => !denied.has(g))
       .flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]),
@@ -383,8 +397,8 @@ export function buildClaudeCodeToolPolicy(
  * suppression as its parent.
  *
  * **The narrowing covers BUILT-INS ONLY — an `mcp__*` name passes through.**
- * Every name in a tool group (`shell`, `file-read`, `file-write`, `web`, `delegation`)
- * is a built-in, so an MCP tool is not something a group can
+ * Every name in a tool group is a built-in — `mcp-resources` included, whose
+ * members carry no server prefix — so an MCP tool is not something a group can
  * deny; M06 says a subagent inherits the run's MCP servers "filtered by its own
  * toolset", which requires those names to survive this intersection or the
  * filter has nothing left to filter with. Dropping them anyway was a bug: a
@@ -1292,7 +1306,18 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return;
     }
     const { groups: deniedGroups } = resolveDeniedGroups(params);
-    const toolPolicy = buildClaudeCodeToolPolicy(deniedGroups);
+    // The EFFECTIVE deny set: the resolved groups plus the adapter-local implied
+    // `orchestration` (A01/M18 L2) — any of `delegation`, `shell`, `file-read`,
+    // `file-write`, `web`, or `subagentsExclusive: true`, takes `Workflow` and
+    // `RemoteTrigger` out with it. Read through `probeToolGating`, the same hook
+    // that reports `impliedBy`, so what the probe says and what the run enforces
+    // cannot disagree. Feeds both the run's policy and, through it, every
+    // subagent definition (`subagentToolPolicy` below). Empty stays empty, so a
+    // run that denies nothing still gets no policy.
+    const effectiveGroups = probeToolGating(this.architecture, deniedGroups, {
+      subagentsExclusive: params.subagentsExclusive === true,
+    }).map((r) => r.group);
+    const toolPolicy = buildClaudeCodeToolPolicy(effectiveGroups);
     const shellDenied = deniedGroups.includes('shell');
 
     // Denying reads or writes while the shell stays live is not a filesystem
