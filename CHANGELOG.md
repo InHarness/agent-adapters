@@ -3,12 +3,13 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
-## [Unreleased]
+## [0.20.1] — 2026-12-17
 
 ### Fixed
 
 - **claude-code: `AskUserQuestion` reaches `onUserInput` under soft path-scope.** The bridge now lives in the unconditional `PreToolUse` hook (active only with `onUserInput` wired). On an `AskUserQuestion` call it emits `user_input_request`, awaits your handler, and hands the model the answer, the decline or the cancel as the reason of a hook deny. The hook runs before the permission stage, so the question works under `bypassPermissions` and under soft path-scope (`dontAsk`) alike. Before, the bridge sat in `canUseTool`, which `dontAsk` never reaches for this tool, so the question was refused under path-scope.
 - **claude-code: no `isError` on an answered or declined question.** The `tool_result` for an `AskUserQuestion` the human answered or declined no longer carries `isError`.
+- **claude-code: a question left unanswered no longer ends the turn after 10 minutes.** The `PreToolUse` hook entry that carries the bridge sets `timeout` to 2 147 483 s, the largest value a Node timer accepts once the CLI multiplies it by 1000 (about 24.8 days). Before, the engine's default hook timeout of 600 000 ms aborted the wait for `onUserInput` and stopped the turn.
 
 ### Changed
 
@@ -17,6 +18,8 @@ All notable changes to `@inharness-ai/agent-adapters` are documented here. Forma
 ### Documentation
 
 - README: the claude-code core note says `AskUserQuestion` is in the catalog only with `onUserInput` wired.
+
+[0.20.1]: https://github.com/InHarness/agent-adapters/compare/v0.20.0...v0.20.1
 
 ## [0.20.0] — 2026-12-08
 
