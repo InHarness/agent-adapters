@@ -19,8 +19,8 @@
 // grace window and a hard cap, both pinned below.
 //
 // Scope note — read before trusting this file. A mocked `query()` has no real stdin, so
-// nothing here can reproduce a closed transport: `canUseTool` is invoked directly and
-// always resolves. What this file pins is the adapter's channel LIFECYCLE. The
+// nothing here can reproduce a closed transport: the `AskUserQuestion` bridge (the
+// matcher-less PreToolUse hook) is invoked directly and always resolves. What this file pins is the adapter's channel LIFECYCLE. The
 // user-visible symptom (`Tool permission request failed: … Stream closed`, reproduced
 // on every work shape and both prompt paths) is owned by the live e2e scenario in
 // src/testing/e2e/claude-code.e2e.test.ts.
@@ -75,6 +75,28 @@ function resultMessage(overrides: Record<string, unknown> = {}): SDKMessage {
     session_id: 'sess-1',
     ...overrides,
   } as unknown as SDKMessage;
+}
+
+type HookFn = (input: unknown, toolUseID: string | undefined, ctx: { signal: AbortSignal }) => Promise<unknown>;
+
+/**
+ * Ask an `AskUserQuestion` the way the engine does: through the matcher-less
+ * PreToolUse hook, which carries the bridge (A01). `canUseTool` only enables the
+ * tool in the catalog and fails closed, so it is not the path a question takes.
+ */
+function askViaHook(
+  options: Record<string, unknown>,
+  toolInput: Record<string, unknown>,
+  toolUseId: string,
+): Promise<unknown> {
+  const entries = (options.hooks as { PreToolUse?: { matcher?: string; hooks: HookFn[] }[] } | undefined)?.PreToolUse ?? [];
+  const bridge = entries.find((h) => h.matcher === undefined);
+  if (!bridge) return Promise.reject(new Error('the matcher-less PreToolUse hook is not installed'));
+  return bridge.hooks[0](
+    { hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: toolInput, tool_use_id: toolUseId },
+    toolUseId,
+    { signal: new AbortController().signal },
+  );
 }
 
 function taskStarted(taskId: string, taskType: string, description: string): SDKMessage {
@@ -174,19 +196,14 @@ async function runScenario(opts: {
     } as unknown as SDKMessage;
 
     // Stand-in for the control request that dies in production. Deferred by a
-    // macrotask deliberately: the real SDK issues can_use_tool from its own reader
+    // macrotask deliberately: the real SDK issues hook callbacks from its own reader
     // task, never synchronously inside `sdkIterator.next()`. Calling it inline here
     // would fire the adapter's user-input waker before its loop has armed it for
     // this iteration, and the run would hang — an artifact of the mock, not a bug.
     await new Promise<void>((resolve) => {
       setImmediate(() => {
-        const canUseTool = options.canUseTool as (
-          toolName: string,
-          input: Record<string, unknown>,
-          ctx: { toolUseID: string },
-        ) => Promise<unknown>;
-        void canUseTool(
-          'AskUserQuestion',
+        void askViaHook(
+          options,
           {
             questions: [
               {
@@ -196,7 +213,7 @@ async function runScenario(opts: {
               },
             ],
           },
-          { toolUseID: 'toolu_test' },
+          'toolu_test',
         ).then(
           () => resolve(),
           () => resolve(),
@@ -261,7 +278,7 @@ describe('claude-code streaming input — background-task session hold', () => {
   });
 
   it('services a post-wake-up AskUserQuestion through the user-input waker', async () => {
-    // Green in both worlds — the mock calls canUseTool directly, bypassing the real
+    // Green in both worlds — the mock calls the bridge hook directly, bypassing the real
     // (closed) transport. This guards the loop's waker race: a control request that
     // arrives after a `task_notification` must still reach onUserInput.
     const { events, askRequests } = await runScenario({
@@ -927,15 +944,10 @@ describe('claude-code — the background-task hold is bounded', () => {
       // session sits in whenever a question is on screen. Deferred a macrotask so the
       // adapter's loop has armed its waker first (see the note in runScenario).
       await new Promise<void>((resolve) => setImmediate(resolve));
-      const canUseTool = options.canUseTool as (
-        t: string,
-        i: Record<string, unknown>,
-        c: { toolUseID: string },
-      ) => Promise<unknown>;
-      void canUseTool(
-        'AskUserQuestion',
+      void askViaHook(
+        options,
         { questions: [{ question: 'now what?', header: 'x', options: [{ label: 'a' }, { label: 'b' }] }] },
-        { toolUseID: 'toolu_held' },
+        'toolu_held',
       ).then((r) => {
         settledWith = r;
       });
@@ -1205,15 +1217,10 @@ function askOnceScript(): Script {
     // in runScenario).
     await new Promise<void>((resolve) => {
       setImmediate(() => {
-        const canUseTool = options.canUseTool as (
-          t: string,
-          i: Record<string, unknown>,
-          c: { toolUseID: string },
-        ) => Promise<unknown>;
-        void canUseTool(
-          'AskUserQuestion',
+        void askViaHook(
+          options,
           { questions: [{ question: 'A or B?', header: 'Pick', options: [{ label: 'A' }] }] },
-          { toolUseID: 'toolu_abort' },
+          'toolu_abort',
         ).then(
           () => resolve(),
           () => resolve(),

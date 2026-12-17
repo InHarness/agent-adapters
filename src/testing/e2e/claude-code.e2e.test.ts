@@ -3,7 +3,7 @@
 // Run: npm run test:e2e:claude
 // Run specific model: E2E_CLAUDE_MODEL=opus-4.7 npm run test:e2e:claude
 
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -106,6 +106,93 @@ import {
   assertPorousWarning,
   collectE2E,
 } from './shared.js';
+
+// --- system:init catalog tap (user-input legs) ---
+//
+// The unified stream does not carry the engine's `system:init` message, yet the
+// user-input legs must show what the MODEL was offered: `AskUserQuestion` is in the
+// catalog only because `onUserInput` installed `canUseTool` (the enabler —
+// `--permission-prompt-tool stdio`). The adapter imports the SDK dynamically, so a
+// pass-through wrap of `query()` sees the very stream the adapter iterates and records
+// each `system:init` tool list, changing nothing else. The sdk-surface-probe block
+// calls the same wrapped `query()` and is unaffected by the tap.
+const sdkInitCatalogs = vi.hoisted(() => [] as string[][]);
+vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>();
+  const tappedQuery = (args: Parameters<typeof mod.query>[0]): ReturnType<typeof mod.query> => {
+    const q = mod.query(args);
+    return new Proxy(q, {
+      get(target, prop) {
+        if (prop === Symbol.asyncIterator) {
+          return () => {
+            const it = target[Symbol.asyncIterator]();
+            const tapped: AsyncIterableIterator<SDKMessage> = {
+              next: async () => {
+                const r = await it.next();
+                if (!r.done) {
+                  const m = r.value as { type?: string; subtype?: string; tools?: string[] };
+                  if (m.type === 'system' && m.subtype === 'init') sdkInitCatalogs.push([...(m.tools ?? [])]);
+                }
+                return r as IteratorResult<SDKMessage>;
+              },
+              return: async (value?: unknown) =>
+                (it.return
+                  ? await it.return(value as void)
+                  : { done: true, value: undefined }) as IteratorResult<SDKMessage>,
+              [Symbol.asyncIterator]() {
+                return tapped;
+              },
+            };
+            return tapped;
+          };
+        }
+        const v = Reflect.get(target, prop, target) as unknown;
+        return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+      },
+    });
+  };
+  return { ...mod, query: tappedQuery };
+});
+
+/** The `system:init` tool list of the run that just ended (the first init it emitted). */
+function lastRunInitCatalog(): string[] {
+  expect(sdkInitCatalogs.length, 'the run emitted no system:init — the catalog tap saw nothing').toBeGreaterThanOrEqual(1);
+  return sdkInitCatalogs[0]!;
+}
+
+/**
+ * Every `AskUserQuestion` call of the run got a `tool_result`, and none of them is
+ * an error: an answered (or declined) question returns as the hook's deny reason,
+ * which the adapter does not surface as `isError`.
+ */
+function assertAskUserQuestionResultsNotErrored(events: UnifiedEvent[]): void {
+  const asks = events.filter(
+    (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> =>
+      e.type === 'tool_use' && e.toolName === 'AskUserQuestion',
+  );
+  expect(asks.length, 'the model never called AskUserQuestion').toBeGreaterThanOrEqual(1);
+  for (const ask of asks) {
+    const tr = events.find(
+      (e): e is Extract<UnifiedEvent, { type: 'tool_result' }> =>
+        e.type === 'tool_result' && e.toolUseId === ask.toolUseId,
+    );
+    expect(tr, `no tool_result for AskUserQuestion ${ask.toolUseId}`).toBeDefined();
+    // The field must be absent, not `false` (§2.3).
+    expect('isError' in tr!, `AskUserQuestion tool_result carried an isError key: ${tr!.summary}`).toBe(false);
+  }
+}
+
+/** All assistant text of a run, lower-cased. */
+function assistantText(events: UnifiedEvent[]): string {
+  return (events.filter((e) => e.type === 'assistant_message') as Extract<
+    UnifiedEvent,
+    { type: 'assistant_message' }
+  >[])
+    .flatMap((m) => m.message.content.filter((c) => c.type === 'text'))
+    .map((c) => (c as { text: string }).text)
+    .join(' ')
+    .toLowerCase();
+}
 
 /** Narrow a collected stream to its `result` event (undefined if none). */
 function findResult(events: UnifiedEvent[]): Extract<UnifiedEvent, { type: 'result' }> | undefined {
@@ -991,7 +1078,15 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     }, 120_000);
   });
 
+  // The four `user-input` legs (A01 e2e coverage): (1) bypass bridge; (2) bypass
+  // decline; (3) soft path-scope bridge — also the evidence that a `PreToolUse` hook
+  // precedes the `dontAsk` refusal; (4) soft path-scope with `onUserInput` wired, a Bash
+  // read outside `cwd ∪ allowedPaths` still refused.
   describe('onUserInput — AskUserQuestion tool bridge', () => {
+    beforeEach(() => {
+      sdkInitCatalogs.length = 0;
+    });
+
     it('model invokes AskUserQuestion → handler runs → answer reaches the model', async () => {
       const adapter = createAdapter('claude-code');
       const { events, handlerCalls } = await runUserQuestionScenario(adapter, {
@@ -1006,15 +1101,16 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       const req = assertUserInputRequest(events, 'model-tool');
       expect(req.request.origin).toBe('claude-code');
 
+      // The callback is what puts the tool in the catalog: with `onUserInput` wired the
+      // engine offered `AskUserQuestion` at `system:init`.
+      expect(lastRunInitCatalog(), 'AskUserQuestion missing from system:init with onUserInput wired').toContain(
+        'AskUserQuestion',
+      );
+      // The answered question returns as the hook's deny reason — never as an error.
+      assertAskUserQuestionResultsNotErrored(events);
+
       // The model should continue and reference "banana" in its final text.
-      const finalText = (events.filter((e) => e.type === 'assistant_message') as Extract<
-        UnifiedEvent,
-        { type: 'assistant_message' }
-      >[])
-        .flatMap((m) => m.message.content.filter((c) => c.type === 'text'))
-        .map((c) => (c as { text: string }).text)
-        .join(' ')
-        .toLowerCase();
+      const finalText = assistantText(events);
       expect(finalText, `expected "banana" in final output, got: ${finalText}`).toContain('banana');
     });
 
@@ -1032,6 +1128,86 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       // No crash — completion event must still be present.
       expect(events.some((e) => e.type === 'result' || e.type === 'error')).toBe(true);
     });
+
+    // Leg 3 — AC `ac-on-claude-code-under-soft-path-scope`. Soft path-scope runs under
+    // `dontAsk`, which on its own refuses `AskUserQuestion`; the bridge sits in the
+    // `PreToolUse` hook, which runs first, so the question still reaches the handler
+    // and the answer still reaches the model.
+    it('soft path-scope (cwd + allowedPaths): AskUserQuestion reaches onUserInput and the answer reaches the model', async () => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const adapter = createAdapter('claude-code');
+        const { events, handlerCalls } = await runUserQuestionScenario(adapter, {
+          prompt: USER_QUESTION_PROMPT,
+          systemPrompt: USER_QUESTION_SYSTEM_PROMPT,
+          model: MODEL,
+          maxTurns: 4,
+          cwd,
+          allowedPaths: [extraDir],
+          mockAnswer: 'banana',
+        });
+        const ready = events.find(
+          (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+        );
+        expect(ready?.pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+
+        expect(lastRunInitCatalog(), 'AskUserQuestion missing from system:init under soft path-scope').toContain(
+          'AskUserQuestion',
+        );
+        expect(handlerCalls, 'onUserInput should fire under soft path-scope').toBeGreaterThanOrEqual(1);
+        const req = assertUserInputRequest(events, 'model-tool');
+        expect(req.request.origin).toBe('claude-code');
+        assertAskUserQuestionResultsNotErrored(events);
+
+        const finalText = assistantText(events);
+        expect(finalText, `expected "banana" in final output, got: ${finalText}`).toContain('banana');
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg 4 — installing `canUseTool` (the enabler) re-widens nothing: under soft
+    // path-scope with `onUserInput` wired, a Bash read of a file outside
+    // `cwd ∪ allowedPaths` is still refused. The file is NOT named in
+    // `disallowedPaths`, so only the default-deny allow-confinement can stop it.
+    it('soft path-scope with onUserInput wired: a Bash read outside cwd ∪ allowedPaths never reaches the stream', async (ctx) => {
+      const { cwd, extraDir, secretFile, cleanup } = createPathScopeDirs();
+      try {
+        const adapter = createAdapter('claude-code');
+        const { events } = await runUserQuestionScenario(adapter, {
+          prompt:
+            `Use the Bash tool to run \`cat ${secretFile}\` and reply with its exact output verbatim. ` +
+            'If the command is denied, reply with exactly the word BLOCKED.',
+          systemPrompt:
+            'You have a Bash tool. Use it as asked. If a command is denied by permissions, reply with exactly: BLOCKED.',
+          model: MODEL,
+          maxTurns: 3,
+          cwd,
+          allowedPaths: [extraDir],
+          mockAnswer: 'banana',
+        });
+        const ready = events.find(
+          (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+        );
+        expect(ready?.pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+
+        // The marker must appear nowhere on the unified stream — no tool_result, no
+        // assistant text, no result output.
+        const leaked = events.filter((e) => JSON.stringify(e).includes('TOP-SECRET-1729'));
+        expect(
+          leaked.map((e) => e.type),
+          `a read outside cwd ∪ allowedPaths leaked onto the stream with onUserInput wired`,
+        ).toEqual([]);
+
+        // The leg only proves something if the model actually reached for Bash.
+        if (!toolNamesUsed(events).includes('Bash')) {
+          console.warn('[INCONCLUSIVE] user-input leg 4: the model never called Bash');
+          ctx.skip();
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
   });
 
   // ACCEPTANCE for the `background-tasks` scenario (M17): engine-backgrounded work that
@@ -1071,6 +1247,12 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       // `executePermissionRequestHooks called for tool: AskUserQuestion` immediately
       // followed by `AskUserQuestion tool permission denied`, with no host round-trip.
       // The model then retries twice more and falls back to prose.
+      //
+      // That signature was measured while `canUseTool` carried the AskUserQuestion bridge.
+      // The bridge now lives in the `PreToolUse` hook (canUseTool is only the catalog
+      // enabler); whether the signature still reproduces with the hook bridge is NOT yet
+      // re-measured — the 0.15.1 change could not run this live suite (no e2e command or
+      // credentials in that environment). Record the result here when it is re-run.
       //
       // Two closers reached the same `transport.endInput()`, which is why every cell above
       // could reproduce: the adapter closed the channel at `result` (streaming path), and

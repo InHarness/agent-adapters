@@ -77,6 +77,28 @@ function errors(events: UnifiedEvent[]): Error[] {
   return events.flatMap((e) => (e.type === 'error' ? [e.error] : []));
 }
 
+type HookFn = (input: unknown, toolUseID: string | undefined, ctx: { signal: AbortSignal }) => Promise<unknown>;
+
+/**
+ * Ask an `AskUserQuestion` the way the engine does: through the matcher-less
+ * PreToolUse hook, which carries the bridge (A01). `canUseTool` only enables the
+ * tool in the catalog and fails closed.
+ */
+function askViaHook(
+  options: Record<string, unknown>,
+  toolInput: Record<string, unknown>,
+  toolUseId: string,
+): Promise<unknown> {
+  const entries = (options.hooks as { PreToolUse?: { matcher?: string; hooks: HookFn[] }[] } | undefined)?.PreToolUse ?? [];
+  const bridge = entries.find((h) => h.matcher === undefined);
+  if (!bridge) return Promise.reject(new Error('the matcher-less PreToolUse hook is not installed'));
+  return bridge.hooks[0](
+    { hook_event_name: 'PreToolUse', tool_name: 'AskUserQuestion', tool_input: toolInput, tool_use_id: toolUseId },
+    toolUseId,
+    { signal: new AbortController().signal },
+  );
+}
+
 
 function toolUse(id: string, name = 'Bash', input: Record<string, unknown> = { command: 'x' }): SDKMessage {
   return sdk({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } });
@@ -148,15 +170,10 @@ describe('claude-code — toolCallTimeoutMs', () => {
       yield toolUse('toolu_ask', 'AskUserQuestion', { questions: [] });
       await new Promise<void>((resolve) => {
         setImmediate(() => {
-          const canUseTool = options.canUseTool as (
-            t: string,
-            i: Record<string, unknown>,
-            c: { toolUseID: string },
-          ) => Promise<unknown>;
-          void canUseTool(
-            'AskUserQuestion',
+          void askViaHook(
+            options,
             { questions: [{ question: 'A or B?', header: 'Pick', options: [{ label: 'A' }] }] },
-            { toolUseID: 'toolu_ask' },
+            'toolu_ask',
           ).then(
             () => resolve(),
             () => resolve(),

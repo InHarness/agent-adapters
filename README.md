@@ -1040,7 +1040,8 @@ await collectEvents(adapter.execute({
 
 Every built-in an adapter knows is classified by exact name: into one group, into the
 **core** (tools the run itself depends on — on claude-code task tracking, `ToolSearch` and
-`AskUserQuestion` — never gated), or into the adapter-suppressed list. On claude-code
+`AskUserQuestion` — never gated; `AskUserQuestion` is in the catalog only with `onUserInput`
+wired), or into the adapter-suppressed list. On claude-code
 the skill tool and every shell alias (`TaskOutput`/`TaskStop` and their old spellings,
 `Monitor`, `REPL`) are `shell` members. A name the adapter does not know is blocked under
 any deny.

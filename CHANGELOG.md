@@ -3,6 +3,21 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+
+- **claude-code: `AskUserQuestion` reaches `onUserInput` under soft path-scope.** The bridge now lives in the unconditional `PreToolUse` hook (active only with `onUserInput` wired). On an `AskUserQuestion` call it emits `user_input_request`, awaits your handler, and hands the model the answer, the decline or the cancel as the reason of a hook deny. The hook runs before the permission stage, so the question works under `bypassPermissions` and under soft path-scope (`dontAsk`) alike. Before, the bridge sat in `canUseTool`, which `dontAsk` never reaches for this tool, so the question was refused under path-scope.
+- **claude-code: no `isError` on an answered or declined question.** The `tool_result` for an `AskUserQuestion` the human answered or declined no longer carries `isError`.
+
+### Changed
+
+- **claude-code: `canUseTool` is the `AskUserQuestion` enabler, not the bridge.** It is installed only when `onUserInput` is wired, because supplying it is what makes the CLI keep `AskUserQuestion` in the catalog. What it answers is a fail-closed safeguard: any other tool is **denied under path-scope** (allowing a call the default-deny allow set did not pre-approve would widen the path-scope ceiling) and allowed outside it; an `AskUserQuestion` that reaches it is denied with a message. Without `onUserInput`, `AskUserQuestion` is absent from the catalog, as before.
+
+### Documentation
+
+- README: the claude-code core note says `AskUserQuestion` is in the catalog only with `onUserInput` wired.
+
 ## [0.20.0] — 2026-12-08
 
 > **Breaking.** On claude-code a deny you already pass now takes away more than it did. Read *Breaking* below before upgrading. The new tool groups also widen `ToolGroup`: an exhaustive `switch` over it needs three new arms.

@@ -8,7 +8,16 @@
 // re-exports the adapter) never statically requires the SDK. Consumers needing
 // the SDK's in-process MCP primitives import them directly from
 // `@anthropic-ai/claude-agent-sdk` (createSdkMcpServer, tool).
-import type { SDKMessage, SDKUserMessage, Options, Query, SdkPluginConfig } from '@anthropic-ai/claude-agent-sdk';
+import type {
+  SDKMessage,
+  SDKUserMessage,
+  Options,
+  Query,
+  SdkPluginConfig,
+  HookCallback,
+  HookCallbackMatcher,
+  PreToolUseHookInput,
+} from '@anthropic-ai/claude-agent-sdk';
 import type {
   RuntimeAdapter,
   RuntimeExecuteParams,
@@ -473,6 +482,63 @@ export function subagentsExclusiveDenial(
     `Refused: this run may only start its own defined agent types (subagentsExclusive), and ${named} ` +
     `is not one of them. Call the Agent tool again with subagent_type set exactly to one of: ${allowed}.`
   );
+}
+
+/**
+ * `timeout` (seconds) of the `PreToolUse` entry that carries the `AskUserQuestion`
+ * bridge predicate (A01 — User input; L7 fact 4).
+ *
+ * Verified 2026-12-17 against CLI 2.1.280 / SDK 0.3.280 (read from the CLI binary,
+ * not observed live — a live check runs longer than 10 minutes): every hook callback
+ * runs under the engine's own timeout, `matcher.timeout ? matcher.timeout * 1000 :
+ * 600000` — the field is in seconds, the CLI converts it to milliseconds, and the
+ * default is 600 000 ms (10 minutes). On expiry the CLI reports `PreToolUse hook
+ * timed out (per-hook abort)`, the turn stops and the model receives no answer, so a
+ * human slower than 10 minutes would lose the turn. Node clamps a timer above
+ * 2^31−1 ms to 1 ms, so the largest usable value is `floor((2^31−1) / 1000)` =
+ * 2147483 s (about 24.8 days). Not visible in the SDK's type surface: re-check on
+ * every pin bump.
+ */
+export const ASK_USER_QUESTION_HOOK_TIMEOUT_S = Math.floor((2 ** 31 - 1) / 1000);
+
+/**
+ * The `questions` of an `AskUserQuestion` tool input, read defensively into the
+ * unified `UserInputQuestion` shape, as the `PreToolUse` bridge predicate puts it
+ * into the `UserInputRequest`.
+ */
+export function askUserQuestionQuestions(input: Record<string, unknown> | undefined): UserInputQuestion[] {
+  const rawQuestions = Array.isArray(input?.questions) ? (input.questions as Record<string, unknown>[]) : [];
+  return rawQuestions.map((q) => ({
+    question: (q.question as string) ?? '',
+    header: q.header as string | undefined,
+    options: Array.isArray(q.options)
+      ? (q.options as Record<string, unknown>[]).map((o) => ({
+          label: (o.label as string) ?? '',
+          description: o.description as string | undefined,
+        }))
+      : undefined,
+    multiSelect: q.multiSelect as boolean | undefined,
+  }));
+}
+
+/**
+ * The text the model receives as the effective outcome of a bridged
+ * `AskUserQuestion`: the human's answer, or the decline / cancel. The bridge is the
+ * unconditional `PreToolUse` hook's predicate, and a hook deny cannot carry a
+ * synthetic tool_result, so the answer rides the hook's `permissionDecisionReason`.
+ * The `USER_ANSWER:` strings are the existing contract with the model.
+ */
+export function formatUserAnswer(questions: readonly UserInputQuestion[], res: UserInputResponse): string {
+  if (res.action === 'accept' && res.answers) {
+    const formatted = questions
+      .map((q, i) => {
+        const answer = (res.answers?.[i] ?? []).join(', ');
+        return `- ${q.question} → ${answer}`;
+      })
+      .join('\n');
+    return `USER_ANSWER: The user responded to AskUserQuestion:\n${formatted}`;
+  }
+  return `USER_ANSWER: The user declined to answer (action=${res.action}).`;
 }
 
 // --- Debug logging ---
@@ -1663,6 +1729,104 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       crossSessionInbound: 'refuse',
     } as Options['settings'];
 
+    // User input — unified bridge covering two SDK-side channels:
+    //  (a) AskUserQuestion tool (first-class model tool) via the unconditional
+    //      PreToolUse hook's bridge predicate (canUseTool only enables the tool
+    //      in the catalog and fails closed; it never bridges)
+    //  (b) MCP elicitation (server-side side-channel) via options.onElicitation
+    // Both are pumped through a single queue into the main event loop so we can
+    // yield a UnifiedEvent, await the handler, and resolve the SDK promise.
+    // Declared ahead of the unconditional PreToolUse hook below so that hook can
+    // reach the queue and the effective handler.
+    type PendingUserInput =
+      | {
+          kind: 'model-tool';
+          req: UserInputRequest;
+          resolveResponse: (r: UserInputResponse) => void;
+        }
+      | {
+          kind: 'mcp-elicitation';
+          req: UserInputRequest;
+          legacy: ElicitationRequest;
+          resolveResponse: (r: ElicitationResponse) => void;
+        };
+    const pendingUserInputs: PendingUserInput[] = [];
+    let userInputWaker: (() => void) | null = null;
+    /**
+     * The entry the drain has taken off the queue and not yet settled. Between the
+     * `shift()` and the settle the drain yields (`user_input_request`, the legacy
+     * `elicitation_request`) and awaits the handler, and a consumer that abandons
+     * the stream at one of those yields ends the generator with the entry in
+     * neither the queue nor anyone's hands. `settleAllPending()` settles it too, so
+     * the bridge hook awaiting it is released with a cancel deny on that exit as well.
+     */
+    let drainingUserInput: PendingUserInput | null = null;
+
+    /**
+     * Settle a pending request without an answer. `'cancel'` and `'decline'` are the
+     * two shapes both response types share, so one call site covers both variants —
+     * TypeScript will not narrow the union's `resolveResponse` down to a common
+     * signature on its own, and writing the branch out inline meant three copies of
+     * an if/else whose arms were character-for-character identical.
+     */
+    const settleUnanswered = (p: PendingUserInput, action: 'cancel' | 'decline'): void => {
+      if (p.kind === 'model-tool') p.resolveResponse({ action });
+      else p.resolveResponse({ action });
+    };
+
+    /**
+     * Settle EVERY outstanding request and empty the queue. Idempotent, so the
+     * teardown that always runs it costs nothing when the drain already did.
+     *
+     * The invariant it exists for: a promise the SDK is awaiting must never outlive
+     * the run. Each entry holds an unresolved promise the SDK parked a call on — the
+     * `PreToolUse` bridge hook for an `AskUserQuestion` (`model-tool`), or an
+     * `onElicitation` call — and resolving it is the only thing that lets that call,
+     * and the closure behind it, go. For the hook a `cancel` becomes a deny carrying
+     * the cancel reason, so the engine's tool call ends instead of hanging. Resolving
+     * an already-settled entry is a no-op, so the in-flight entry is settled here
+     * unconditionally.
+     */
+    const settleAllPending = (action: 'cancel' | 'decline' = 'cancel'): void => {
+      const draining = drainingUserInput;
+      drainingUserInput = null;
+      if (draining) settleUnanswered(draining, action);
+      for (const p of pendingUserInputs.splice(0)) settleUnanswered(p, action);
+    };
+
+    /**
+     * Tool-use ids of the `AskUserQuestion` calls the `PreToolUse` bridge answered —
+     * with the human's answer, a decline or a cancel alike. The engine reports such a
+     * call's tool_result as an error because the answer rides a hook deny; the
+     * tool_result mapping reads this set to tell a bridged answer from a refusal.
+     */
+    const bridgeAnsweredToolUseIds = new Set<string>();
+
+    // Resolve effective handler: onUserInput wins; otherwise bridge onElicitation.
+    const effectiveUserInputHandler: UserInputHandler | undefined = params.onUserInput
+      ? params.onUserInput
+      : params.onElicitation
+        ? async (req) => {
+            const legacyResp = await params.onElicitation!({
+              elicitationId: req.requestId,
+              source: req.origin,
+              message: req.questions[0]?.question ?? '',
+              requestedSchema: (req.native as { requestedSchema?: Record<string, unknown> } | undefined)
+                ?.requestedSchema,
+              mode: (req.native as { mode?: 'form' | 'url' } | undefined)?.mode,
+              url: (req.native as { url?: string } | undefined)?.url,
+              native: req.native,
+            });
+            return {
+              action: legacyResp.action,
+              answers:
+                legacyResp.action === 'accept' && legacyResp.content
+                  ? [[JSON.stringify(legacyResp.content)]]
+                  : undefined,
+            };
+          }
+        : undefined;
+
     // Outbound peer messaging (M06/A01) — a `query()` run registers as an addressable
     // peer, and `SendMessage({to})` can inject a prompt into ANY session of the same
     // user. The same tool is how the model re-enters a subagent it spawned, so the
@@ -1671,15 +1835,28 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // (by task id, id prefix, or the `name` given at spawn) is allowed; anything else
     // is denied with a reason the model can act on.
     //
-    // A PreToolUse hook rather than `canUseTool`: our runs are `bypassPermissions` or
-    // `dontAsk`, and neither consults `canUseTool` for an ordinary tool — a predicate
-    // there would never fire. Hooks run in every permission mode. The same hook
-    // records the `name` of every `Agent`/`Task` spawn, since that is the handle the
-    // model is told to address, and — with `subagentsExclusive: true` — denies an
-    // `Agent`/`Task` call whose `subagent_type` names no definition in `subagents`
-    // (an errored tool_result; the run continues, no new UnifiedEvent). Hook, not
-    // `canUseTool`, for the same reason: it must hold under `bypassPermissions` and
-    // with `Agent` in `autoApproveTools` (`allowedTools`), which skip `canUseTool`.
+    // A PreToolUse hook rather than `canUseTool`, and registered on every run: the
+    // callback is installed only when the consumer supplies a user-input handler;
+    // outside path-scope the run is in `bypassPermissions`, where the SDK does not
+    // consult `canUseTool` for a tool the mode auto-approves; and under `dontAsk`
+    // (soft path-scope) the mode refuses before the callback is reached. A gate
+    // there would not fire. The hook runs before the permission stage, in either
+    // mode. It carries no matcher, so it sees every tool call, records the `name`
+    // of every `Agent`/`Task` spawn (the handle the model is told to address), and
+    // carries three predicates:
+    //  1. the `SendMessage` `to` predicate above;
+    //  2. with `subagentsExclusive: true`, a deny of an `Agent`/`Task` call whose
+    //     `subagent_type` names no definition in `subagents` (an errored
+    //     tool_result; the run continues, no new UnifiedEvent). It must hold under
+    //     `bypassPermissions` and with `Agent` in `autoApproveTools`
+    //     (`allowedTools`), where an auto-approved `Agent` never reaches
+    //     `canUseTool`;
+    //  3. with a user-input handler in play, the `AskUserQuestion` bridge: it emits
+    //     `user_input_request`, awaits the handler and returns a deny whose reason
+    //     is the answer (or the decline / cancel).
+    // The entry carries `timeout: ASK_USER_QUESTION_HOOK_TIMEOUT_S` so the engine's
+    // default 10-minute hook timeout never cuts off a human answer; the two
+    // synchronous predicates on the same entry return at once and are unaffected.
     {
       const existingHooks = (options.hooks ?? {}) as Record<string, unknown[]>;
       options.hooks = {
@@ -1688,11 +1865,60 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           ...(existingHooks.PreToolUse ?? []),
           {
             hooks: [
-              async (input: unknown) => {
-                const { tool_name: toolName, tool_input: toolInput } = input as {
-                  tool_name?: string;
-                  tool_input?: Record<string, unknown>;
-                };
+              (async (hookInput, hookToolUseId, hookOptions) => {
+                const input = hookInput as PreToolUseHookInput;
+                const { tool_name: toolName } = input;
+                const toolInput = input.tool_input as Record<string, unknown> | undefined;
+                if (toolName === 'AskUserQuestion' && effectiveUserInputHandler) {
+                  // The AskUserQuestion bridge (M01/A01): the hook runs before the
+                  // permission stage, so it answers under `bypassPermissions` and under
+                  // `dontAsk` (soft path-scope), where the mode alone would refuse the
+                  // tool. The answer returns to the model as the deny reason.
+                  const questions = askUserQuestionQuestions(toolInput);
+                  const requestId = input.tool_use_id ?? hookToolUseId ?? '';
+                  const req: UserInputRequest = {
+                    requestId,
+                    source: 'model-tool',
+                    origin: 'claude-code',
+                    questions,
+                    native: toolInput,
+                  };
+                  // Settled by the drain (answer, decline) or, on every exit path of the
+                  // run, by `settleUnanswered` / `settleAllPending` with a cancel. The
+                  // hook's own abort signal is raced as well: when the engine gives up on
+                  // the hook (its timeout, a torn-down query) the entry leaves the queue
+                  // and the hook returns a cancel deny rather than awaiting a consumer
+                  // answer no one will read.
+                  const hookSignal = hookOptions?.signal;
+                  const res = await new Promise<UserInputResponse>((resolve) => {
+                    const entry: PendingUserInput = { kind: 'model-tool', req, resolveResponse: resolve };
+                    if (hookSignal?.aborted) {
+                      resolve({ action: 'cancel' });
+                      return;
+                    }
+                    hookSignal?.addEventListener(
+                      'abort',
+                      () => {
+                        const at = pendingUserInputs.indexOf(entry);
+                        if (at !== -1) pendingUserInputs.splice(at, 1);
+                        resolve({ action: 'cancel' });
+                      },
+                      { once: true },
+                    );
+                    pendingUserInputs.push(entry);
+                    userInputWaker?.();
+                    userInputWaker = null;
+                  });
+                  if (requestId) bridgeAnsweredToolUseIds.add(requestId);
+                  return {
+                    continue: true,
+                    hookSpecificOutput: {
+                      hookEventName: 'PreToolUse',
+                      permissionDecision: 'deny',
+                      permissionDecisionReason: formatUserAnswer(questions, res),
+                    },
+                  };
+                }
                 if (toolName === 'Agent' || toolName === 'Task') {
                   // Definitions-only delegation: refused before any helper starts, so a
                   // denied spawn never registers a name `SendMessage` could address.
@@ -1725,9 +1951,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                       'sessions, peers or teammates is disabled.',
                   },
                 };
-              },
+              }) satisfies HookCallback,
             ],
-          },
+            timeout: ASK_USER_QUESTION_HOOK_TIMEOUT_S,
+          } satisfies HookCallbackMatcher,
         ],
       } as Options['hooks'];
     }
@@ -1765,51 +1992,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       } as Options['hooks'];
     }
 
-    // User input — unified bridge covering two SDK-side channels:
-    //  (a) AskUserQuestion tool (first-class model tool) via canUseTool
-    //  (b) MCP elicitation (server-side side-channel) via options.onElicitation
-    // Both are pumped through a single queue into the main event loop so we can
-    // yield a UnifiedEvent, await the handler, and resolve the SDK promise.
-    type PendingUserInput =
-      | {
-          kind: 'model-tool';
-          req: UserInputRequest;
-          resolveResponse: (r: UserInputResponse) => void;
-        }
-      | {
-          kind: 'mcp-elicitation';
-          req: UserInputRequest;
-          legacy: ElicitationRequest;
-          resolveResponse: (r: ElicitationResponse) => void;
-        };
-    const pendingUserInputs: PendingUserInput[] = [];
-    let userInputWaker: (() => void) | null = null;
-
-    /**
-     * Settle a pending request without an answer. `'cancel'` and `'decline'` are the
-     * two shapes both response types share, so one call site covers both variants —
-     * TypeScript will not narrow the union's `resolveResponse` down to a common
-     * signature on its own, and writing the branch out inline meant three copies of
-     * an if/else whose arms were character-for-character identical.
-     */
-    const settleUnanswered = (p: PendingUserInput, action: 'cancel' | 'decline'): void => {
-      if (p.kind === 'model-tool') p.resolveResponse({ action });
-      else p.resolveResponse({ action });
-    };
-
-    /**
-     * Settle EVERY outstanding request and empty the queue. Idempotent, so the
-     * teardown that always runs it costs nothing when the drain already did.
-     *
-     * The invariant it exists for: a promise the SDK is awaiting must never outlive
-     * the run. Each entry holds an unresolved promise the SDK parked a `canUseTool`
-     * or `onElicitation` call on, and resolving it is the only thing that lets that
-     * call — and the closure behind it — go.
-     */
-    const settleAllPending = (action: 'cancel' | 'decline' = 'cancel'): void => {
-      for (const p of pendingUserInputs.splice(0)) settleUnanswered(p, action);
-    };
-
     // Settles when this run is aborted (explicitly or by `timeoutMs`). Raced
     // against everything the loop can park on — the SDK's next message and the
     // consumer's user-input handler — so abort() is enforceable even when the
@@ -1826,80 +2008,42 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // at the top of the main loop and share the userInputWaker wake mechanism.
     const pendingPushEmits: { text: string; images?: ImageInput[]; timestamp: number }[] = [];
 
-    // Resolve effective handler: onUserInput wins; otherwise bridge onElicitation.
-    const effectiveUserInputHandler: UserInputHandler | undefined = params.onUserInput
-      ? params.onUserInput
-      : params.onElicitation
-        ? async (req) => {
-            const legacyResp = await params.onElicitation!({
-              elicitationId: req.requestId,
-              source: req.origin,
-              message: req.questions[0]?.question ?? '',
-              requestedSchema: (req.native as { requestedSchema?: Record<string, unknown> } | undefined)
-                ?.requestedSchema,
-              mode: (req.native as { mode?: 'form' | 'url' } | undefined)?.mode,
-              url: (req.native as { url?: string } | undefined)?.url,
-              native: req.native,
-            });
-            return {
-              action: legacyResp.action,
-              answers:
-                legacyResp.action === 'accept' && legacyResp.content
-                  ? [[JSON.stringify(legacyResp.content)]]
-                  : undefined,
-            };
-          }
-        : undefined;
-
-    // (a) Intercept AskUserQuestion via canUseTool
+    // (a) canUseTool — the catalog enabler, installed iff a user-input handler is
+    // wired (`onUserInput`, or `onElicitation` bridged into it) (A01).
+    // Supplying the callback is what makes the SDK spawn the CLI with
+    // `--permission-prompt-tool stdio`; without that flag the CLI disables
+    // AskUserQuestion in non-interactive mode, so the tool never enters the catalog.
+    // The callback is NOT the bridge — the PreToolUse hook predicate above is.
+    // Under `bypassPermissions` the callback is not consulted for a tool the
+    // mode auto-approves, and under `dontAsk` the mode refuses first, so a call
+    // that does reach it is one neither mode settled. What it answers is a
+    // fail-closed safeguard:
+    //  - AskUserQuestion reaches it only if the hook did not answer: deny with a
+    //    message, enqueue nothing — never a second bridge.
+    //  - any other tool under path-scope: deny. Such a call was not pre-approved by
+    //    the default-deny allow set, and allowing it would re-widen M15's ceiling.
+    //  - any other tool outside path-scope: allow. Under bypassPermissions only
+    //    AskUserQuestion has been measured reaching the callback.
     if (effectiveUserInputHandler) {
-      options.canUseTool = (async (toolName: string, input: Record<string, unknown>, ctx: { toolUseID: string }) => {
-        if (toolName !== 'AskUserQuestion') {
-          return { behavior: 'allow', updatedInput: input } as const;
-        }
-        const rawQuestions = Array.isArray(input.questions) ? (input.questions as Record<string, unknown>[]) : [];
-        const questions: UserInputQuestion[] = rawQuestions.map((q) => ({
-          question: (q.question as string) ?? '',
-          header: q.header as string | undefined,
-          options: Array.isArray(q.options)
-            ? (q.options as Record<string, unknown>[]).map((o) => ({
-                label: (o.label as string) ?? '',
-                description: o.description as string | undefined,
-              }))
-            : undefined,
-          multiSelect: q.multiSelect as boolean | undefined,
-        }));
-        const req: UserInputRequest = {
-          requestId: ctx.toolUseID,
-          source: 'model-tool',
-          origin: 'claude-code',
-          questions,
-          native: input,
-        };
-        const res = await new Promise<UserInputResponse>((resolve) => {
-          pendingUserInputs.push({ kind: 'model-tool', req, resolveResponse: resolve });
-          userInputWaker?.();
-          userInputWaker = null;
-        });
-        // Translate the response into a canUseTool decision. Since SDK's PermissionResult
-        // cannot carry a synthetic tool_result, we encode the answer in the deny `message`
-        // so the model sees it as the tool's effective outcome.
-        if (res.action === 'accept' && res.answers) {
-          const formatted = questions
-            .map((q, i) => {
-              const answer = (res.answers?.[i] ?? []).join(', ');
-              return `- ${q.question} → ${answer}`;
-            })
-            .join('\n');
+      options.canUseTool = (async (toolName: string, input: Record<string, unknown>) => {
+        if (toolName === 'AskUserQuestion') {
           return {
             behavior: 'deny',
-            message: `USER_ANSWER: The user responded to AskUserQuestion:\n${formatted}`,
+            message:
+              'AskUserQuestion was refused by the agent-adapters fail-closed safeguard: the question ' +
+              'did not pass through the adapter\'s user-input bridge, so it was not shown to the user ' +
+              'and no answer is available.',
           } as const;
         }
-        return {
-          behavior: 'deny',
-          message: `USER_ANSWER: The user declined to answer (action=${res.action}).`,
-        } as const;
+        if (pathScope.requested) {
+          return {
+            behavior: 'deny',
+            message:
+              `The ${toolName} call was refused by the agent-adapters fail-closed safeguard: under ` +
+              'path-scope a tool call outside the pre-approved allow set is not permitted.',
+          } as const;
+        }
+        return { behavior: 'allow', updatedInput: input } as const;
       }) as Options['canUseTool'];
     }
 
@@ -2190,16 +2334,20 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // ones. A plain string prompt makes the SDK mark the query single-turn and
     // call `transport.endInput()` at the first `result` ("First result received
     // for single-turn query, closing stdin"), which closes the CLI's stdin. The
-    // CLI is spawned with `--permission-prompt-tool stdio`, so its control
-    // protocol rides that same stdin: once closed, a permission/user-input
-    // request raised after the result — exactly what happens when the engine
-    // holds the session for background work and then wakes the model — is
-    // denied inside the CLI with no host round-trip ("Tool permission request
-    // failed: Stream closed"). Feeding an iterable keeps that decision ours, so
-    // the end-of-turn policy below (which honours in-flight background work)
-    // actually governs. `streamingInput` still gates pushMessage() alone; a
-    // one-shot run closes the channel at its result and terminates exactly as
-    // it did with a string prompt. See M11/M17.
+    // CLI's control protocol rides that same stdin — hook callbacks (the
+    // `AskUserQuestion` bridge included) on every run, and `canUseTool` too when
+    // a user-input handler is wired (`onUserInput`, or `onElicitation` bridged
+    // into it) and the CLI is spawned with `--permission-prompt-tool stdio`.
+    // Once closed, a hook callback or user-input request raised after the
+    // result — exactly what happens when the engine holds the session for
+    // background work and then wakes the model — gets no host round-trip.
+    // (The recorded "Tool permission request failed: Stream closed" signature
+    // was measured while `canUseTool` carried the bridge and is pending
+    // re-measurement with the hook bridge.) Feeding an iterable keeps that
+    // decision ours, so the end-of-turn policy below (which honours in-flight
+    // background work) actually governs. `streamingInput` still gates
+    // pushMessage() alone; a one-shot run closes the channel at its result and
+    // terminates exactly as it did with a string prompt. See M11/M17.
     const inputChannel: InputChannel = createInputChannel(buildUserMessage(seedContent));
     run.closeInputChannel = () => inputChannel.close();
     if (params.streamingInput) {
@@ -2224,12 +2372,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // --- Background-task session hold (M17) ---
     // The engine keeps the session alive past a turn's `result` while background
     // work is in flight, then wakes the model. The adapter must keep ITS side of
-    // the transport open for that whole window: the CLI's control protocol
-    // (permission prompts, AskUserQuestion) is multiplexed onto the same stdin
-    // the input channel feeds, so closing the channel at `result` leaves the
-    // woken model unable to ask anything — the request is denied inside the CLI
-    // with no host round-trip and nothing on the stream but a `Stream closed`
-    // tool result.
+    // the transport open for that whole window: the CLI's control protocol (hook
+    // callbacks — the AskUserQuestion bridge among them — on every run, plus
+    // `canUseTool` when a user-input handler is wired: `onUserInput`, or
+    // `onElicitation` bridged into it) is multiplexed onto the same stdin the
+    // input channel feeds, so closing the channel at `result` leaves the woken
+    // model unable to ask anything: its question gets no host round-trip; the
+    // adapter sees no request and raises no error. What the model gets back was
+    // recorded as a `Stream closed` tool result while `canUseTool` carried the
+    // bridge, and is pending re-measurement with the hook bridge.
     //
     // WHETHER to hold: the engine offers a signal, but only half of one. The `Stop`
     // hook fires at every turn boundary carrying `background_tasks`, documented as
@@ -2380,6 +2531,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // awaits the consumer handler, then resolves the SDK-side promise.
         while (pendingUserInputs.length > 0) {
           const pending = pendingUserInputs.shift()!;
+          drainingUserInput = pending;
           yield { type: 'user_input_request', request: pending.req };
           // Backwards-compat: also yield the legacy elicitation_request event.
           if (pending.kind === 'mcp-elicitation') {
@@ -2396,6 +2548,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           if (!effectiveUserInputHandler) {
             // Defensive: bridges are only registered when a handler exists.
             settleUnanswered(pending, 'decline');
+            drainingUserInput = null;
             run.idleClock.end(`uin:${pending.req.requestId}`);
             run.caps.inputAnswered(pending.req.requestId);
             continue;
@@ -2423,6 +2576,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
               // Settle the SDK-side promise so the callback doesn't leak, and
               // cancel everything still queued behind it.
               settleUnanswered(pending, 'cancel');
+              drainingUserInput = null;
               yield* endRunTerminally();
               return;
             }
@@ -2439,8 +2593,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                     : undefined,
               });
             }
+            drainingUserInput = null;
           } catch (err) {
             settleUnanswered(pending, 'cancel');
+            drainingUserInput = null;
             yield { type: 'error', error: err instanceof Error ? err : new Error(String(err)), phase: 'runtime' };
           }
         }
@@ -2754,12 +2910,24 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
               for (const block of normalized.content) {
                 if (block.type === 'toolResult') {
+                  // A bridged AskUserQuestion (answered, declined or cancelled) comes
+                  // back from the engine flagged as an error, because the answer rides
+                  // the adapter's own hook deny. It is not a tool failure, so the unified
+                  // event omits `isError` entirely — absent, not `false` (M01/A01 L1).
+                  // Every other tool_result, the errored subagentsExclusive refusal
+                  // included, keeps the engine's flag.
+                  //
+                  // Deliberate: the `toolResult` block kept in `rawMessages` retains the
+                  // native `is_error` flag. rawMessages is the engine-faithful transcript
+                  // (it also carries `native`), and the spec states the obligation for
+                  // the unified `tool_result` event only.
+                  const bridged = bridgeAnsweredToolUseIds.delete(block.toolUseId);
                   yield {
                     type: 'tool_result',
                     toolUseId: block.toolUseId,
                     summary: block.content,
                     isSubagent,
-                    isError: block.isError,
+                    ...(bridged ? {} : { isError: block.isError }),
                     subagentTaskId,
                   };
                 }
@@ -3184,9 +3352,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // Settle anything the SDK is still awaiting. This `finally` runs on EVERY exit
       // — the abort/timeout early returns, a throw, and a consumer that abandons the
       // stream mid-iteration (the generator's own `.return()`) — and only the
-      // user-input drain settled the map before, so a `canUseTool`/`onElicitation`
-      // promise outstanding on any other path leaked its callback and closure for
-      // the lifetime of the process.
+      // user-input drain settled the map before, so a promise the `PreToolUse`
+      // bridge hook (`AskUserQuestion`) or an `onElicitation` call was awaiting on
+      // any other path leaked its callback and closure for the lifetime of the
+      // process. Here the hook is released with a cancel deny. Teardown never awaits
+      // `Query.interrupt()` (see `interruptRun`): the settle, not the interrupt, is
+      // what ends the wait.
       settleAllPending();
       await materialized?.cleanup().catch((err) =>
         console.warn('[agent-adapters] claude-code skill cleanup failed', err),

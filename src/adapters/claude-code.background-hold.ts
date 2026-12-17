@@ -6,13 +6,19 @@
 // `result`?"). Keeping it here means the bounds can be tested by driving the machine
 // directly instead of scripting a whole fake `query()`.
 //
-// WHY A HOLD EXISTS AT ALL. The CLI is spawned with `--permission-prompt-tool stdio`,
-// so its permission/control protocol is multiplexed onto the SAME stdin the prompt
-// channel feeds. The engine keeps the session alive past a turn's `result` while
-// background work is in flight and then wakes the model — if the adapter has already
-// ended its input iterable, the SDK has called `transport.endInput()` and the woken
-// model's `AskUserQuestion` is denied inside the CLI in ~4ms, with no host round-trip
-// ("Tool permission request failed: AbortError: Stream closed"). See
+// WHY A HOLD EXISTS AT ALL. The CLI's control protocol is multiplexed onto the SAME
+// stdin the prompt channel feeds: hook callbacks — the unconditional `PreToolUse`
+// hook that carries the `AskUserQuestion` bridge among them — ride it on every run,
+// and on a run with a user-input handler wired (`onUserInput`, or `onElicitation`
+// bridged into it) the CLI is also spawned with `--permission-prompt-tool stdio`,
+// so `canUseTool` rides it too. The engine keeps the session alive past a turn's
+// `result` while background work is in flight and then wakes the model — if the
+// adapter has already ended its input iterable, the SDK has called
+// `transport.endInput()` and the woken model's `AskUserQuestion` gets no host
+// round-trip; the adapter sees no request and raises no error. What the model gets
+// back was recorded as a `Stream closed` tool result ("Tool permission request
+// failed: AbortError: Stream closed") while `canUseTool` carried the bridge, and is
+// pending re-measurement with the hook bridge. See
 // spec/modules/M17-background-tasks.md and spec/adapters/A01-claude-code.md.
 
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -331,9 +337,9 @@ export const BACKGROUND_WAKEUP_GRACE_MS = 15_000;
  * WHAT EXPIRY MEANS. It ends the run, through the same path `abort()` uses, with a
  * typed `AdapterBackgroundHoldExpiredError`. It must NEVER be "close the input
  * channel and carry on": that channel is the only host→CLI control transport (MCP,
- * `canUseTool`, hooks, elicitation all ride it), so closing it under a live CLI
- * leaves a half-dead session that keeps producing plausible output with four
- * capabilities silently gone. See the M17 notes and A01.
+ * hooks, elicitation and — when installed — `canUseTool` all ride it), so closing
+ * it under a live CLI leaves a half-dead session that keeps producing plausible
+ * output with four capabilities silently gone. See the M17 notes and A01.
  *
  * 90s IS THE MEASURED STARTING POINT, nothing more. A consumer that applies its own
  * stream timeout must size this cap UNDER it: the cap only arms at a held `result`,

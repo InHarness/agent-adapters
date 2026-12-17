@@ -34,7 +34,7 @@ This is the **reference adapter** — closest to the UnifiedEvent semantics, bec
 - **TODO / things to watch**:
   - New thinking modes (beyond ADAPTIVE_THINKING_ONLY). Keep `src/models.ts:ADAPTIVE_THINKING_ONLY` in sync when Anthropic ships a new adaptive-only model. **Claude Fable 5 (`claude-fable-5`) added 2026-06-09**, **Claude Opus 5 (`claude-opus-5`, 1M context) added 2026-07-28** and **Claude Fable 5.1 (`claude-fable-5-1`, 1M context) added 2026-09-07** — all adaptive-only, in the set. Watch for `claude-mythos-5` (restricted-access Mythos tier; no public model ID published yet — add the alias once Anthropic documents one).
   - Elicitation API stability — `options.onElicitation` is still relatively new; watch for signature changes.
-  - `canUseTool` callback ergonomics — if the SDK adds a first-class ask-user tool type, reduce our custom AskUserQuestion plumbing.
+  - `AskUserQuestion` plumbing — if the SDK adds a first-class ask-user tool type (or stops tying the tool's availability to `--permission-prompt-tool`), reduce our enabler/bridge split (see "User input — enabler vs bridge" below).
   - Preset expansion — currently only `'claude_code'`. If more presets ship, `claude_usePreset` should accept them.
   - Per-MCP-tool filtering at the options level — currently needs a `PreToolUse` hook matcher (see "Permission model"). If a first-class allow/deny list for MCP tool names lands in `Options`, revisit the `planMode` mapping and consider exposing `params.planModeAllowedTools`.
 
@@ -49,7 +49,7 @@ This is the **reference adapter** — closest to the UnifiedEvent semantics, bec
   - `thinking: { type: 'enabled' | 'adaptive'; budget_tokens? }`
   - `effort: 'low' | 'medium' | 'high'`
   - `mcpServers` — `McpStdioServerConfig | McpSSEServerConfig | McpHttpServerConfig | McpSdkServerConfig`
-  - `canUseTool(toolName, input) => Promise<...>` — fires before a tool call; used by adapter for `AskUserQuestion` bridging
+  - `canUseTool(toolName, input) => Promise<...>` — permission-prompt callback. The adapter installs it **only when `onUserInput` is wired**, as the `AskUserQuestion` **catalog enabler** (supplying it makes the SDK spawn the CLI with `--permission-prompt-tool stdio`) plus a fail-closed safeguard. It is **not** the `AskUserQuestion` bridge — that lives in the unconditional `PreToolUse` hook
   - `onElicitation(request) => Promise<...>` — MCP server elicitation side-channel
   - `resume: sessionId` — native session resumption
   - `env` — pass-through env vars for the spawned process
@@ -75,7 +75,7 @@ This is the **reference adapter** — closest to the UnifiedEvent semantics, bec
 | `system` subtype=`task_notification` | `subagent_completed` | status mapped onto the unified vocabulary |
 | `system` subtype=`compact_boundary` | `flush` | |
 | `tool_use_summary` | `tool_use` + synthetic `tool_result` | accumulated; `isSubagent` flagged |
-| `canUseTool('AskUserQuestion', ...)` | `user_input_request` (source=`'model-tool'`) | adapter intercepts, calls `onUserInput` |
+| `PreToolUse` hook on `AskUserQuestion` (only with `onUserInput` wired) | `user_input_request` (source=`'model-tool'`) | the hook's bridge predicate calls `onUserInput` and returns a deny whose `permissionDecisionReason` carries the answer / decline / cancel; the matching `tool_result` carries **no** `isError` |
 | `options.onElicitation(req)` | `user_input_request` (source=`'mcp-elicitation'`) | MCP side-channel |
 | `tool_use { toolName: 'TodoWrite' }` inside assistant | `todo_list_updated` (source=`'model-tool'`) + `ContentBlock.todoList` | **replaces** both `tool_use` event and `ContentBlock.toolUse` in rawMessages. The matching `tool_result` is also suppressed — its `{ oldTodos, newTodos }` payload is redundant. `result.todoListSnapshot` carries the last seen items. See `src/adapters/claude-code.ts:todoItemsFromTodoWriteInput` for the mapping (id is synthesized from array index). |
 | `result` | `result` | includes `sessionId` for resume, `todoListSnapshot` when TodoWrite was used. In streaming-input mode **multiple** `result` events are emitted — one per delivered turn |
@@ -103,7 +103,7 @@ How the adapter wires it (`src/adapters/claude-code.ts`):
    - **Fable 5 extra constraint (informational):** Fable 5 additionally rejects an *explicit* `thinking: { type: 'disabled' }` with a 400 (it is accepted on Opus 4.7/4.8) — the param must simply be omitted. This adapter never emits `'disabled'` (the `claude_thinking` branch only produces `'adaptive'`/`'enabled'`, and omits `thinking` entirely when unset), so the constraint is unreachable here. No adapter code is needed unless a future change starts emitting `'disabled'`.
    - **Opus 5 effort ladder (not exposed yet):** `claude-opus-5` accepts `low|medium|high|xhigh|max` (default `high`), wider than the `claude_effort` knob's `low|medium|high`. Widening it is a deliberate open question in the spec (`spec/index.md`, open question #8), not an oversight — do not add `'xhigh'`/`'max'` to `src/options.ts` without a brief. Related watch item: on Opus 5, `thinking: { type: 'disabled' }` at effort `xhigh`/`max` is a 400. Unreachable today (the adapter never emits `'disabled'`), but it constrains any future disabled-thinking path.
 2. **Dual-channel user input**:
-   - **Model-tool channel**: `canUseTool` with `toolName === 'AskUserQuestion'` — the model is asking the user directly. Adapter builds `UserInputRequest` from the tool input.
+   - **Model-tool channel**: the model calls `AskUserQuestion` — it is asking the user directly. Adapter builds `UserInputRequest` from the tool input. See "User input — enabler vs bridge" below: the bridge is the `PreToolUse` hook, `canUseTool` only makes the tool exist.
    - **MCP channel**: `options.onElicitation` — an MCP server sent `elicitation/request`. Adapter builds `UserInputRequest` with `source: 'mcp-elicitation'`.
    - Both converge on the single `onUserInput` handler from `RuntimeExecuteParams`.
 3. **`architectureConfig` keys** (`src/adapters/claude-code.ts:121+`):
@@ -131,6 +131,15 @@ How the adapter wires it (`src/adapters/claude-code.ts`):
 
     Recommendation: for resumed calls, omit `maxTurns` or set it generously above the prior turn count. The unified `RuntimeExecuteParams.maxTurns` JSDoc spells out the per-adapter semantics. The adapter passes `params.maxTurns` straight through to `Options.maxTurns` (`src/adapters/claude-code.ts:221`); we deliberately do NOT translate it (e.g. by computing `maxTurns = sdkPriorTurnCount + paramsMaxTurns`) because there is no SDK API to read the loaded session's turn count, and best-effort guessing would silently break consumers who actually want a session-cumulative cap.
 
+## User input — enabler vs bridge
+
+With `onUserInput` wired, the model's `AskUserQuestion` reaches the consumer as `user_input_request` and the answer reaches the model — under `bypassPermissions` **and** under soft path-scope (`dontAsk`). Two mechanisms share the job; neither does the other's:
+
+- **`canUseTool` is the catalog enabler**, installed iff `onUserInput` is wired. Supplying it is what makes the SDK pass `--permission-prompt-tool stdio`; without that flag the CLI disables `AskUserQuestion` in non-interactive mode and the tool never enters the catalog. It is not the bridge: under `dontAsk` the mode refuses `AskUserQuestion` before the callback is consulted.
+- **The bridge is a predicate in the unconditional `PreToolUse` hook** (the same hook that gates outbound `SendMessage` and carries `subagentsExclusive`), active only with `onUserInput` wired. On `AskUserQuestion` it emits `user_input_request`, awaits the handler (raced with the abort signal), and returns a **deny** whose `permissionDecisionReason` carries the answer, the decline or the cancel. The hook precedes the permission stage, so it answers under `dontAsk` and `bypassPermissions` alike. The model gets the answer as the deny reason; the unified `tool_result` for an answered or declined question carries no `isError`.
+- **What `canUseTool` answers is a fail-closed safeguard, not a path.** Any tool other than `AskUserQuestion`: **deny** under path-scope (a call reaching it was not pre-approved by the default-deny allow set — allowing it would re-widen the M15 ceiling), **allow** outside it. `AskUserQuestion` reaching the callback means the hook did not answer: **deny** with a message — never a second bridge.
+- **Without `onUserInput`** neither the callback nor the predicate is installed and `AskUserQuestion` is absent from the catalog. Expected: there is no one to ask.
+
 <!-- anchor: pm3x9k7q -->
 ## Permission model & read-only agents
 
@@ -140,7 +149,9 @@ Critical mental model for anyone wiring restrictions around `planMode` or MCP to
 2. **Deny rules** — entries in `disallowedTools`
 3. **Permission mode** — `permissionMode`
 4. **Allow rules** — entries in `allowedTools` (auto-approve)
-5. **`canUseTool`** callback — last-resort runtime gate
+5. **`canUseTool`** callback — last-resort runtime gate (in this adapter: the `AskUserQuestion` catalog enabler + fail-closed safeguard, never a bridge — see "User input — enabler vs bridge")
+
+This order is a mental model, not a measured single chain: under `dontAsk` (soft path-scope) the mode refuses `AskUserQuestion` before `canUseTool`, while a `PreToolUse` hook precedes that refusal — observed on the pinned binary, not stated by the types.
 
 Implications:
 
@@ -257,7 +268,7 @@ Constants (in `src/adapters/claude-code.ts`):
   → **Known SDK gap (observed against `@anthropic-ai/claude-agent-sdk@0.2.109`)**: even with `display: 'summarized'` explicitly set, Opus 4.7 emits zero `thinking` content blocks via this SDK — not even an empty placeholder, contrary to the Anthropic documentation. The same call against Opus 4.6 emits 10+ thinking blocks. Verified with `examples/claude-code/thinking.ts` (defaults to Opus 4.7 + the bear puzzle). Adapter-side fix is correct per docs; restoration likely needs an SDK bump or upstream issue. Use `MODEL=opus-4.6 npx tsx examples/claude-code/thinking.ts` to confirm thinking does work end-to-end through the adapter.
 
 - **"`AskUserQuestion` invocations don't fire `onUserInput`"**
-  → Confirm `onUserInput` (or deprecated `onElicitation`) is set on `RuntimeExecuteParams`. Without it, the adapter doesn't intercept `canUseTool`. Also: if the model calls a *different* ask-user tool, it won't bridge — name must be exactly `AskUserQuestion`.
+  → Confirm `onUserInput` (or deprecated `onElicitation`) is set on `RuntimeExecuteParams`. Without it the adapter installs neither `canUseTool` (so the CLI drops `AskUserQuestion` from the catalog — check `system:init` tools) nor the bridge predicate in the `PreToolUse` hook. Also: if the model calls a *different* ask-user tool, it won't bridge — name must be exactly `AskUserQuestion`. If the tool is in the catalog but the `tool_result` carries a `dontAsk` refusal, the hook bridge did not answer — the mode refused before `canUseTool` could (binary fact 2 below).
 
 - **"MCP elicitation request arrives but no `user_input_request` event"**
   → `options.onElicitation` is only wired when the consumer provides `onUserInput`. Re-check the handler is present and that the MCP server actually emits `elicitation/request` (test with MCP inspector).
@@ -285,6 +296,16 @@ Constants (in `src/adapters/claude-code.ts`):
 - The built-in inventory (`CLAUDE_CODE_TOOL_GROUPS` + `CLAUDE_CODE_UNGATED_BUILTINS` + `CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS`) is hand-kept. On every pin bump, run the unit drift guard (parses `sdk-tools.d.ts`) **and** the live `sdk-surface-probe` e2e leg 1 (`system:init` tools) — the latter found `DesignSync`, which has no published schema.
 - Soft path-scope (`dontAsk`) pre-approves each consumer MCP server with `mcp__<key normalized to [A-Za-z0-9_-]>__*` in `settings.permissions.allow` — without it `dontAsk` refuses every MCP tool. Never `mcp__*` (CLI skips a server-less wildcard allow) or bare `mcp__<name>` (CLI splits on `__`). The key `workspace` is reserved by the CLI (built-in server with shell/web-fetch): skipped with a warning on every run. (0.10.0)
 - `crossSessionInbound: 'refuse'` is pinned via `options.settings` (a `Settings` key, not a query option), merged with path-scope `permissions`. Visible in `adapter_ready.sdkConfig`.
-- Outbound `SendMessage` is gated by an unconditional **PreToolUse hook** (not `canUseTool` — `bypassPermissions`/`dontAsk` never consult it): `to` must be a task id / ≥6-char unambiguous id prefix / spawn `name` of a subagent this run started. Verified live on 0.3.263.
+- Outbound `SendMessage` is gated by an unconditional **PreToolUse hook** (not `canUseTool` — `bypassPermissions` does not consult it for a tool the mode auto-approves and `dontAsk` refuses before it): `to` must be a task id / ≥6-char unambiguous id prefix / spawn `name` of a subagent this run started. Verified live on 0.3.263. The same hook carries the `AskUserQuestion` bridge predicate when `onUserInput` is wired.
+- **Pin-bump checklist — `AskUserQuestion` binary facts.** None of these is visible in the SDK's type surface; the enabler/bridge split rests on them, so re-check each live on every pin bump (last measured 2026-12-17, SDK `0.3.280` / CLI `2.1.280`) and record the result in the spec's verified-pin log:
+  1. The CLI's `isEnabled` gate disables `AskUserQuestion` in non-interactive mode unless a permission-prompt tool is configured — which the SDK passes (`--permission-prompt-tool stdio`) only when `canUseTool` is supplied.
+  2. The same gate also disables it when allowed channels are configured in non-interactive mode.
+  3. Under `dontAsk` the mode refuses `AskUserQuestion` before `canUseTool` is consulted (the `tool_result` carries the mode's refusal, the callback is never called), while a `PreToolUse` hook precedes that refusal.
+  4. Under `bypassPermissions` `canUseTool` **is** consulted for `AskUserQuestion`.
+  5. **Hook-callback timeout.** The CLI computes a callback hook's timeout as `matcher.timeout ? matcher.timeout * 1000 : 600000` — the matcher's `timeout` is in **seconds**; without it the default is **600 000 ms (10 min)**. On expiry the CLI logs `PreToolUse hook timed out (per-hook abort)` and **stops the turn** (it does not answer the model). Node clamps any timer above 2^31−1 ms to 1 ms, so the largest usable value is `Math.floor((2 ** 31 - 1) / 1000)` s = 2 147 483 s (≈ 24.8 days) — the value of `ASK_USER_QUESTION_HOOK_TIMEOUT_S` on the matcher-less `PreToolUse` entry that carries the bridge. Read from the CLI binary at the pin, not observed live (would need a >10-minute test); re-read the formula and default on every pin bump.
+
+  Items 1–2 are fact 1 (catalog gate), item 3 is fact 2 (`dontAsk` order), item 4 is fact 3 (`bypassPermissions` order), item 5 is fact 4 (hook-callback timeout) of the spec's binary facts.
+
+  e2e: the `onUserInput — AskUserQuestion tool bridge` block in `src/testing/e2e/claude-code.e2e.test.ts` covers the legs (bypass, soft path-scope, soft scope with an out-of-scope Bash read).
 - Re-entry and the hold: `TaskRegistry.start()` clears the finished mark, and the adapter re-`touch`es the hold after `start` (the pre-switch touch parks against the stale registry).
 
