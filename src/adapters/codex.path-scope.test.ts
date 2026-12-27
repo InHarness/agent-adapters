@@ -5,6 +5,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { collectEvents } from '../utils.js';
 import { createTestParams } from '../testing/helpers.js';
+import { probePathScope } from '../path-scope.js';
 
 let capturedThreadOptions: Record<string, unknown> | null = null;
 
@@ -54,5 +55,18 @@ describe('codex path scoping', () => {
     expect((warning as { message: string }).message).toContain('/work/secret');
     // And the run still reaches adapter_ready (no throw for "unsupported").
     expect(events.some((e) => e.type === 'adapter_ready')).toBe(true);
+  });
+
+  // Allow-only adapter: the carve-out is not guaranteed, and the probe says so
+  // before dispatch so consumers do not assume an unenforced deny.
+  it('reports disallowedPaths unenforceable from probePathScope (allow-only expressiveness limitation)', () => {
+    const scope = probePathScope('codex', {
+      cwd: '/work',
+      allowedPaths: ['/work/a'],
+      disallowedPaths: ['/work/a/secret'],
+    });
+    expect(scope.strength).toBe('hard');
+    expect(scope.allowed).toEqual(['/work/a']);
+    expect(scope.unenforceable).toEqual(['/work/a/secret']);
   });
 });

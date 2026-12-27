@@ -26,9 +26,11 @@ import { redactSecrets } from '../redact.js';
 import { checkPeerSdkVersion } from '../sdk-version.js';
 import { materializeSkills, type MaterializedSkills } from '../skills-tempdir.js';
 import { inferMediaType, readImageAsBase64 } from '../images-tempdir.js';
-import { probePathScope } from '../path-scope.js';
+import { probePathScope, type ResolvedPathScope } from '../path-scope.js';
 import {
   checkToolPolicy,
+  pathScopeHiddenGroups,
+  resolvePathScopeHiding,
   resolveDeniedGroups,
   isPorousCombination,
   porousCombinationWarning,
@@ -214,6 +216,11 @@ const GEMINI_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // set, so a shell deny that names only `run_shell_command` leaves the output of
   // already-started commands readable.
   shell: ['run_shell_command', 'list_background_processes', 'read_background_output'],
+  // The SDK's skill tool (M18 matrix: soft, deny-only). A `skills` deny — named,
+  // left out of `keepToolGroups`, or implied by a `shell` deny (plan mode
+  // included) — excludes it. Its reach is `unconfinable` (it can load skills
+  // discovered outside `cwd`), so a soft path-scope hides it too.
+  skills: ['activate_skill'],
   'file-read': [
     'read_file',
     'read_many_files',
@@ -232,7 +239,10 @@ const GEMINI_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // these were named, a `file-read` deny was bypassable through a spawned helper
   // with no way to close it. Denying `delegation` closes it; denying `file-read`
   // alone still does not — see the file-read escape surface in src/tool-groups.ts.
-  // Names verified against gemini-cli-core 0.38.2.
+  // Names verified against gemini-cli-core 0.38.2. The exclusion removes these
+  // tools from the PARENT's registry only; whether a spawned subagent builds its
+  // tool set from that filtered registry — and so inherits the exclusion of the
+  // other groups — is UNVERIFIED at this pin and is not promised.
   //
   // Forward note: at `^0.38.0` `excludeTools` — the only gating primitive this
   // adapter uses — is DEPRECATED in favour of the Policy Engine (`coreTools`,
@@ -245,16 +255,53 @@ const GEMINI_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // harness's own modes, or reads MCP resources. The `excludeTools` entry is
   // empty, a deny is accepted, and the probe reports `soft` with the memberless
   // escape surface. L7 pin-bump audit (A04): every `@google/gemini-cli-core` bump
-  // checks that no member appeared in these three classes — with a deny-only
-  // primitive, a new tool there is reachable until this table names it.
+  // checks that no member appeared in `orchestration`, `product-surface`,
+  // `product-files` or `mcp-resources` — with a deny-only primitive, a new tool
+  // there is reachable until this table names it.
   orchestration: [],
   'product-surface': [],
+  'product-files': [],
   'mcp-resources': [],
 };
 
 /** Tool names to exclude for a set of denied groups. */
 export function geminiExcludedTools(deniedGroups: readonly ToolGroup[]): string[] {
   return deniedGroups.flatMap((g) => GEMINI_TOOL_GROUPS[g]);
+}
+
+/**
+ * Identifiers withheld under ANY path-scope (M15, A04 reach table): `save_memory`
+ * writes outside `cwd` on both of its targets — the global `~/.gemini/GEMINI.md`,
+ * or, with scope `project`, `~/.gemini/tmp/<id>/memory/GEMINI.md` (checked on the
+ * installed 0.38.2) — so it is `unconfinable`. It is withheld rather than counted
+ * by the hiding rule — it keeps its `file-write` group, which therefore survives
+ * path-scope (`write_file` and `replace` are `path-ruled` and stay offered).
+ *
+ * `GEMINI_CLI_HOME` relocates every `~/.gemini` path the SDK uses — both memory
+ * targets and the resume mapping included. The adapter neither sets nor reads it;
+ * either way the targets stay outside every declared scope.
+ */
+export const GEMINI_PATH_SCOPE_WITHHELD_TOOLS: readonly string[] = ['save_memory'];
+
+/**
+ * Tool names path-scope removes from gemini's registry for a run (M15 L2 layer 2,
+ * plus the adapter's withholding). Empty when no path-scope is requested (neither
+ * `allowedPaths` nor `disallowedPaths` non-empty).
+ *
+ * - The groups {@link pathScopeHiddenGroups} hides at the run's strength — `shell`
+ *   and `skills` under `soft`, background-process tools and `activate_skill`
+ *   included. This is path-scope hiding,
+ *   NOT an M18 deny: it fires no `shell ⇒ skills` implication, and the probe
+ *   reports it through `probeToolGating`'s `pathScope` / `pathFields` options.
+ *   gemini cannot restore a hidden identifier (`autoApproveTools` is ignored).
+ * - {@link GEMINI_PATH_SCOPE_WITHHELD_TOOLS}, under any path-scope.
+ */
+export function geminiPathScopeExcludedTools(
+  pathScope: Pick<ResolvedPathScope, 'requested' | 'strength'>,
+): string[] {
+  if (!pathScope.requested) return [];
+  const hidden = pathScopeHiddenGroups('gemini', pathScope.strength).flatMap((g) => GEMINI_TOOL_GROUPS[g]);
+  return [...new Set([...hidden, ...GEMINI_PATH_SCOPE_WITHHELD_TOOLS])];
 }
 
 export class GeminiAdapter implements RuntimeAdapter {
@@ -295,8 +342,18 @@ export class GeminiAdapter implements RuntimeAdapter {
       runAbort.signal.addEventListener('abort', () => resolve('abort'), { once: true });
     });
 
+    // Filesystem path scoping — SOFT gate (model-visible, NOT OS-enforced).
+    // Probed BEFORE the tool policy: the kept-but-hidden refusal (M18 rule 4) is
+    // judged on the post-degradation strength, because the strength decides which
+    // groups path-scope hides. `allowedPaths` map to Config.includeDirectories so
+    // those roots join the workspace gemini-cli's tools validate against
+    // (WorkspaceContext). gemini is allow-only: it has no construct-time deny
+    // primitive, so `disallowedPaths` carve-outs are surfaced as unenforceable
+    // (one-shot warning below) rather than silently honored.
+    const pathScope = probePathScope(this.architecture, params);
+
     // Built-in tool gating (M18) — the pre-dispatch gate, before any SDK import.
-    const policyError = checkToolPolicy(this.architecture, params);
+    const policyError = checkToolPolicy(this.architecture, params, { pathScope: pathScope.strength });
     if (policyError) {
       yield { type: 'error', error: policyError, phase: 'init' };
       return;
@@ -420,12 +477,8 @@ export class GeminiAdapter implements RuntimeAdapter {
       (archConfig.gemini_approvalMode as string | undefined) ?? (params.onUserInput ? 'default' : 'yolo');
     const cwd = params.cwd ?? process.cwd();
 
-    // Filesystem path scoping — SOFT gate (model-visible, NOT OS-enforced).
-    // `allowedPaths` map to Config.includeDirectories so those roots join the
-    // workspace gemini-cli's tools validate against (WorkspaceContext). gemini has
-    // no construct-time deny primitive, so `disallowedPaths` carve-outs are surfaced
-    // as unenforceable rather than silently honored.
-    const pathScope = probePathScope('gemini', params);
+    // Path-scope was probed before the tool policy (top of runSession); surface the
+    // allow-only expressiveness limitation once.
     if (pathScope.unenforceable.length) {
       yield {
         type: 'warning',
@@ -471,8 +524,21 @@ export class GeminiAdapter implements RuntimeAdapter {
     // the unified contract; see approvalMode comment above).
     // The old hardcoded plan-mode exclusion list is gone — plan mode desugars
     // into deny-groups and is subsumed by the group mapping above.
+    // Under any path-scope the hidden `shell` group (background-process tools
+    // included), the hidden `skills` group (`activate_skill`) and the withheld
+    // `save_memory` ride the same exclusion; the `file-write` group
+    // (`write_file`, `replace`) stays offered.
+    // The groups an implication adds ride the same exclusion: `shell ⇒ skills`
+    // (plan mode included) excludes `activate_skill`.
     const baseExcluded = params.onUserInput ? [] : ['ask_user'];
-    const merged = [...baseExcluded, ...geminiExcludedTools(deniedGroups)];
+    // Requested ∪ implied — layer 1 of the shared path-scope decision, the same
+    // implication hook the probe reads, without going through its report records.
+    const gatedGroups = resolvePathScopeHiding(this.architecture, deniedGroups).denied;
+    const merged = [
+      ...baseExcluded,
+      ...geminiExcludedTools(gatedGroups),
+      ...geminiPathScopeExcludedTools(pathScope),
+    ];
     const excludeTools = merged.length > 0 ? [...new Set(merged)] : undefined;
 
     // Materialize inline skills. Gemini consumes them programmatically via

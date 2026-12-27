@@ -5,7 +5,10 @@
 // AskUserQuestion out of the catalog in non-interactive mode. It is NOT the bridge —
 // the matcher-less PreToolUse hook is. What the callback answers is a safeguard:
 //   - AskUserQuestion: deny with a message, enqueue nothing (no second bridge);
-//   - any other tool under path-scope: deny (never re-widen M15's ceiling);
+//   - any other tool under path-scope, at either strength: deny (never re-widen
+//     M15's ceiling) — both strengths run `dontAsk`, the residual `options.tools`
+//     is set and `permissions.allow` carries path, MCP-server and by-name rules; a
+//     call none of them settled is denied;
 //   - any other tool outside path-scope: allow with the input unchanged.
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -60,10 +63,27 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
   };
 });
 
+// Host OS-sandbox switch: `undefined` probes the real host; `true`/`false` force
+// what `detectOsSandbox()` finds (bwrap on Linux, sandbox-exec on macOS).
+const host = vi.hoisted(() => ({ osSandbox: undefined as boolean | undefined }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const accessSync = ((path: import('node:fs').PathLike, mode?: number) => {
+    if (host.osSandbox !== undefined && /(?:^|\/)(?:bwrap|sandbox-exec)$/.test(String(path))) {
+      if (host.osSandbox) return;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    }
+    return actual.accessSync(path, mode);
+  }) as typeof actual.accessSync;
+  return { ...actual, accessSync, default: { ...actual, accessSync } };
+});
+
 beforeEach(() => {
   calls = [];
   capturedOptions = null;
   decisions = [];
+  host.osSandbox = undefined;
 });
 
 async function run(params: Partial<RuntimeExecuteParams>): Promise<UnifiedEvent[]> {
@@ -130,6 +150,61 @@ describe('claude-code — canUseTool is a catalog enabler that fails closed', ()
     expect(decisions).toHaveLength(1);
     expect(decisions[0].behavior).toBe('deny');
     expect(decisions[0].message).toMatch(/Bash call was refused by the agent-adapters fail-closed safeguard/);
+    expect(decisions[0].updatedInput).toBeUndefined();
+  });
+
+  it('under a confirmed hard path-scope gate denies any other tool too', async () => {
+    host.osSandbox = true;
+    calls = [{ toolName: 'Edit', input: { file_path: '/etc/hosts' }, toolUseID: 'toolu_edit' }];
+
+    const events = await run({
+      cwd: '/work',
+      allowedPaths: ['/work/a'],
+      architectureConfig: { claude_sandbox: { enabled: true } },
+      onUserInput: async () => ({ action: 'accept', answers: [['A']] }),
+    });
+
+    const ready = events.find((e) => e.type === 'adapter_ready') as { pathScope?: { strength: string } } | undefined;
+    expect(ready?.pathScope?.strength).toBe('hard');
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0].behavior).toBe('deny');
+    expect(decisions[0].message).toMatch(/Edit call was refused by the agent-adapters fail-closed safeguard/);
+    expect(decisions[0].updatedInput).toBeUndefined();
+  });
+
+  // A01 / M15 — with the residual list set under soft path-scope, a Read outside
+  // `cwd ∪ allowedPaths` is refused while onUserInput is wired: no path rule
+  // pre-approves it, the by-name rules never name `Read`, and a call that reaches
+  // the callback is denied rather than re-widening the ceiling.
+  it('under soft path-scope with the residual list set refuses a Read outside cwd ∪ allowedPaths', async () => {
+    calls = [{ toolName: 'Read', input: { file_path: '/etc/passwd' }, toolUseID: 'toolu_read' }];
+
+    await run({
+      cwd: '/work',
+      allowedPaths: ['/work/a'],
+      onUserInput: async () => ({ action: 'accept', answers: [['A']] }),
+    });
+
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    expect(typeof capturedOptions?.canUseTool).toBe('function');
+    // The residual list is set: Read is visible, Bash hidden.
+    const tools = capturedOptions?.tools as string[] | undefined;
+    expect(tools).toBeDefined();
+    expect(tools).toContain('Read');
+    expect(tools).not.toContain('Bash');
+    // No allow rule reaches /etc, and `Read` has no by-name rule.
+    const allow =
+      (capturedOptions?.settings as { permissions?: { allow?: string[] } } | undefined)?.permissions?.allow ?? [];
+    expect(allow).toContain('Read(//work/**)');
+    expect(allow).toContain('Read(//work/a/**)');
+    expect(allow.some((r) => r.includes('/etc'))).toBe(false);
+    expect(allow).not.toContain('Read');
+    expect(allow).not.toContain('AskUserQuestion');
+
+    expect(decisions).toHaveLength(1);
+    expect(decisions[0].behavior).toBe('deny');
+    expect(decisions[0].message).toMatch(/Read call was refused by the agent-adapters fail-closed safeguard/);
     expect(decisions[0].updatedInput).toBeUndefined();
   });
 });

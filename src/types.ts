@@ -706,6 +706,15 @@ export interface RuntimeExecuteParams<A extends Architecture = Architecture> {
    * event for the run when this field is supplied, instead of ignoring it in
    * silence. A tool in a group denied by {@link disallowedToolGroups} stays
    * denied even when named here — a deny always outranks auto-approval.
+   *
+   * **Restoration under path-scope (M15 L2, layer 3).** A group path-scope
+   * hides (it has an identifier the gate cannot bound at the run's strength)
+   * is removed whole; naming one of its identifiers here restores THAT
+   * identifier only — visible and callable, with a reach the scope does not
+   * bound, by your choice. Its siblings stay hidden, and nothing an M18 deny
+   * removed (explicit, preset, `keepToolGroups` complement or implication) is
+   * ever restored. The probe reports it as `restoredBy`. An adapter with no
+   * auto-approval primitive (gemini) cannot restore.
    */
   autoApproveTools?: string[];
 
@@ -724,9 +733,15 @@ export interface RuntimeExecuteParams<A extends Architecture = Architecture> {
    *   application of the remaining enforceable groups. Silently dropping an
    *   unrecognized entry from a security policy would enforce less than was
    *   asked for.
-   * - **A deny outranks {@link autoApproveTools}** and outranks an M15
-   *   path-scope allow rule; where both land on the same rule surface the deny
-   *   is applied last and is never re-widened.
+   * - **Four layers, in this order (M15 L2).** (1) This deny — with the preset,
+   *   the {@link keepToolGroups} complement and every implication such as
+   *   `shell ⇒ skills` — wins: neither {@link autoApproveTools} nor an M15
+   *   path-scope allow rule re-admits a denied tool. (2) Path-scope hides the
+   *   groups its gate cannot bound at the post-degradation strength; hiding is
+   *   not a deny and fires no implication. (3) {@link autoApproveTools}
+   *   restores single identifiers of a hidden group. (4) A group
+   *   {@link keepToolGroups} names, hidden with nothing restored, refuses the
+   *   run.
    * - **Built-ins only.** An MCP tool is never denied by group — MCP tool names
    *   are opaque and cannot be reliably classified. A filesystem MCP server
    *   survives a `file-read` + `file-write` deny; the remedy is to withhold the
@@ -763,6 +778,17 @@ export interface RuntimeExecuteParams<A extends Architecture = Architecture> {
    *   {@link disallowedToolGroups}; duplicates collapse; order is insignificant.
    *   The resolved deny set goes through the same fail-closed gate, so keeping
    *   too little on an adapter that cannot enforce the rest refuses the run.
+   * - **Kept but hidden → refused (M18 rule 4).** Naming a group that
+   *   path-scope ({@link allowedPaths} / {@link disallowedPaths}) hides at the
+   *   strength the run gets after degradation — on claude-code soft: `shell`,
+   *   `skills`, `orchestration`; hard: `orchestration`; on gemini: `shell` —
+   *   refuses the run before dispatch with {@link AdapterToolPolicyError}
+   *   unless {@link autoApproveTools} restores at least one of its identifiers.
+   *   The ways out: leave the group out of this field, or restore the
+   *   identifiers you want (on gemini, which cannot restore, only the first).
+   *   A kept group a deny already removes — a preset such as `planMode`, or an
+   *   implication such as `shell ⇒ skills` under `keepToolGroups: ['skills']` —
+   *   is reported denied, not hidden, and does not refuse.
    * - **Immutable on resume**, like {@link disallowedToolGroups}.
    */
   keepToolGroups?: ToolGroup[];
@@ -1360,8 +1386,11 @@ const SUBAGENTS_EXCLUSIVE_REMEDY: Record<SubagentsExclusiveRefusal, string> = {
 
 /**
  * A requested {@link ToolGroup} cannot be enforced on the target adapter, an
- * unknown group string was supplied, or `subagentsExclusive: true` cannot be
- * honored (M06) — so the run was REFUSED before anything was dispatched.
+ * unknown group string was supplied, `subagentsExclusive: true` cannot be
+ * honored (M06), or `keepToolGroups` names a group path-scope hides with no
+ * identifier of it restored through `autoApproveTools` (M18 rule 4, named in
+ * the message with both ways out) — so the run was REFUSED before anything was
+ * dispatched.
  *
  * WHY THIS IS A REFUSAL, NOT A FAILURE. Every other class in this hierarchy
  * ends a run that had already started. This one is raised before the adapter
@@ -1410,8 +1439,18 @@ export class AdapterToolPolicyError extends AdapterError {
       unknownGroups: string[];
       enforceable: Array<{ group: ToolGroup; strength: ToolGatingStrength }>;
       subagentsExclusive?: SubagentsExclusiveRefusal;
+      /**
+       * Kept-but-hidden groups (M18 rule 4): named in `keepToolGroups`, hidden
+       * by path-scope at the post-degradation strength, with no identifier
+       * restored through `autoApproveTools`. `restorableWith` lists the
+       * identifiers that could restore the group on this adapter — empty where
+       * the adapter cannot restore, so the message offers only dropping it.
+       * Message input only: it is not kept as a structured field.
+       */
+      keptHidden?: Array<{ group: ToolGroup; restorableWith: string[] }>;
     },
   ) {
+    const keptHidden = detail.keptHidden ?? [];
     const parts: string[] = [];
     if (detail.unenforceable.length > 0) {
       parts.push(
@@ -1426,6 +1465,14 @@ export class AdapterToolPolicyError extends AdapterError {
     if (detail.subagentsExclusive !== undefined) {
       parts.push(SUBAGENTS_EXCLUSIVE_CLAUSE[detail.subagentsExclusive]);
     }
+    if (keptHidden.length > 0) {
+      const names = keptHidden.map((k) => `\`${k.group}\``).join(', ');
+      parts.push(
+        `cannot keep ${names}: \`keepToolGroups\` names ${keptHidden.length > 1 ? 'groups' : 'a group'} ` +
+          'that path-scope hides at the strength this run gets, and `autoApproveTools` restores no ' +
+          `identifier of ${keptHidden.length > 1 ? 'them' : 'it'}`,
+      );
+    }
     const hasGroupProblem = detail.unenforceable.length > 0 || detail.unknownGroups.length > 0;
     let tail = 'Nothing was dispatched.';
     if (hasGroupProblem) {
@@ -1437,6 +1484,16 @@ export class AdapterToolPolicyError extends AdapterError {
     }
     if (detail.subagentsExclusive !== undefined) {
       tail += ` ${SUBAGENTS_EXCLUSIVE_REMEDY[detail.subagentsExclusive]}`;
+    }
+    for (const { group, restorableWith } of keptHidden) {
+      tail +=
+        restorableWith.length > 0
+          ? ` For \`${group}\`: leave it out of \`keepToolGroups\`, or restore the identifiers you want ` +
+            `through \`autoApproveTools\` (one of ${restorableWith.map((t) => `\`${t}\``).join(', ')} ` +
+            'suffices; a restored identifier is callable with a reach the path-scope does not bound, and ' +
+            'the rest of the group stays hidden).'
+          : ` For \`${group}\`: leave it out of \`keepToolGroups\` — this adapter cannot restore a hidden ` +
+            'identifier through `autoApproveTools`, so dropping the group is the only way out.';
     }
     super(
       `${adapter} adapter refused the run before dispatch: it ${parts.join(' and ')}. ${tail}`,

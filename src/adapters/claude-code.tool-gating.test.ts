@@ -129,6 +129,8 @@ describe('claude-code tool gating — a deny outranks everything else', () => {
     // at all, so path-scope cannot re-widen the denied group.
     expect(settings.permissions.allow.some((r) => r.startsWith('Edit('))).toBe(false);
     expect(settings.permissions.allow.some((r) => r.startsWith('Write('))).toBe(false);
+    // No rule names `Write(` on the deny side either: `Edit(…)` bounds `Write`.
+    expect(settings.permissions.deny.some((r) => r.startsWith('Write('))).toBe(false);
   });
 
   it('still denies path-scope carve-outs for groups that remain allowed', async () => {
@@ -140,8 +142,9 @@ describe('claude-code tool gating — a deny outranks everything else', () => {
     });
     const settings = capturedOptions?.settings as { permissions: { deny: string[] } };
     expect(settings.permissions.deny).toEqual(
-      expect.arrayContaining(['Read(/work/a/secret/**)']),
+      expect.arrayContaining(['Read(//work/a/secret/**)']),
     );
+    expect(settings.permissions.deny.some((r) => r.startsWith('Write('))).toBe(false);
   });
 });
 
@@ -308,7 +311,7 @@ describe('claude-code tool gating — the eight-group classification', () => {
     const tools = capturedOptions?.tools as string[];
     expect(tools).not.toContain('ExitPlanMode');
     expect(tools).not.toContain('EnterPlanMode');
-    expect(capturedOptions?.disallowedTools).toEqual(expect.arrayContaining(['ExitPlanMode', 'SendUserMessage', 'Brief']));
+    expect(capturedOptions?.disallowedTools).toEqual(expect.arrayContaining(['ExitPlanMode', 'EnterPlanMode']));
     // No capability group is touched: the run can still read, write, run and delegate.
     expect(tools).toEqual(expect.arrayContaining(['Read', 'Write', 'Bash', 'Agent', 'ReadMcpResource']));
   });
@@ -340,10 +343,10 @@ describe('claude-code tool gating — the eight-group classification', () => {
     expect(tools).toEqual(expect.arrayContaining(['Agent', 'Task', 'SendMessage', 'ListAgents', 'ListPeers']));
   });
 
-  it('classifies Skill as a `shell` member — no special case', async () => {
+  it('classifies Skill as the sole `skills` member, not a `shell` member', async () => {
     const { CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
-    expect(CLAUDE_CODE_TOOL_GROUPS.shell).toContain('Skill');
-    for (const g of ALL_TOOL_GROUPS.filter((x) => x !== 'shell')) {
+    expect(CLAUDE_CODE_TOOL_GROUPS.skills).toEqual(['Skill']);
+    for (const g of ALL_TOOL_GROUPS.filter((x) => x !== 'skills')) {
       expect(CLAUDE_CODE_TOOL_GROUPS[g], g).not.toContain('Skill');
     }
   });
@@ -355,19 +358,21 @@ describe('claude-code tool gating — the eight-group classification', () => {
     expect(all).toHaveLength(64);
     expect(CLAUDE_CODE_CORE_TOOLS).toHaveLength(7);
     expect(SUPPRESSED).toHaveLength(4);
-    // Names per group, aliases included (A01 counts identifiers: 6/4/6/2/3/2/14/4).
+    // Names per group, aliases included (A01 counts identifiers: 5/1/4/6/2/3/2/10/4/4).
     const sizes = Object.fromEntries(ALL_TOOL_GROUPS.map((g) => [g, CLAUDE_CODE_TOOL_GROUPS[g].length]));
     expect(sizes).toEqual({
-      shell: 12,
+      shell: 11,
+      skills: 1,
       'file-read': 4,
       'file-write': 6,
       web: 2,
       delegation: 5,
       orchestration: 2,
-      'product-surface': 15,
+      'product-surface': 10,
+      'product-files': 5,
       'mcp-resources': 7,
     });
-    // Exactly the eight vocabulary groups, no more.
+    // Exactly the ten vocabulary groups, no more.
     expect(Object.keys(CLAUDE_CODE_TOOL_GROUPS).sort()).toEqual([...ALL_TOOL_GROUPS].sort());
   });
 
@@ -407,12 +412,15 @@ describe('claude-code tool gating — the eight-group classification', () => {
     }
   });
 
-  it('the plan-mode preset implies `orchestration` but keeps the product tools', async () => {
+  it('the plan-mode preset implies `orchestration` and `product-files` but keeps the plan-mode tools', async () => {
     await run({ planMode: true });
     const tools = capturedOptions?.tools as string[];
     expect(tools).not.toContain('Workflow');
     expect(tools).not.toContain('RemoteTrigger');
-    expect(tools).toEqual(expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode', 'SendUserMessage']));
+    expect(tools).toEqual(expect.arrayContaining(['EnterPlanMode', 'ExitPlanMode']));
+    for (const t of ['SendUserMessage', 'Artifact', 'DesignSync', 'Projects']) {
+      expect(tools, t).not.toContain(t);
+    }
   });
 
   it('carries the implied `orchestration` deny into every subagent definition', async () => {
@@ -429,6 +437,286 @@ describe('claude-code tool gating — the eight-group classification', () => {
     for (const a of Object.values(agents)) {
       expect(a.disallowedTools).toEqual(expect.arrayContaining(['Workflow', 'RemoteTrigger']));
     }
+  });
+});
+
+// A01 Edge cases / M18 Edge cases: a file deny implies `product-files` (D18),
+// shell and web denies leave it, and the plan-mode tools stay offered.
+const PRODUCT_FILES = ['SendUserMessage', 'Brief', 'Artifact', 'DesignSync', 'Projects'];
+
+describe('claude-code tool gating — the product-files implication and the plan-mode tools', () => {
+  // AC: denying only `file-write` leaves `SendUserMessage` absent from the tools offered.
+  it('denying only `file-write` removes the product-files tools, backstopped in disallowedTools', async () => {
+    await run({ disallowedToolGroups: ['file-write'] });
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    for (const t of PRODUCT_FILES) {
+      expect(tools, t).not.toContain(t);
+      expect(deny, t).toContain(t);
+    }
+    // The plan-mode tools are product-surface, untouched by a file deny.
+    expect(tools).toContain('ExitPlanMode');
+  });
+
+  // AC: denying only `shell` leaves `SendUserMessage` in the tools offered.
+  it('denying only `shell` keeps the product-files tools offered', async () => {
+    await run({ disallowedToolGroups: ['shell'] });
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    for (const t of PRODUCT_FILES) {
+      expect(tools, t).toContain(t);
+      expect(deny, t).not.toContain(t);
+    }
+  });
+
+  it('denying only `web` keeps the product-files tools offered', async () => {
+    await run({ disallowedToolGroups: ['web'] });
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    for (const t of PRODUCT_FILES) {
+      expect(tools, t).toContain(t);
+      expect(deny, t).not.toContain(t);
+    }
+  });
+
+  // AC: soft path-scope with `planMode: true` offers ExitPlanMode and EnterPlanMode.
+  it('under soft path-scope with planMode, ExitPlanMode and EnterPlanMode are offered', async () => {
+    await run({ cwd: '/work', allowedPaths: ['/work/a'], planMode: true });
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    const tools = capturedOptions?.tools as string[];
+    expect(tools).toContain('ExitPlanMode');
+    expect(tools).toContain('EnterPlanMode');
+  });
+
+  // AC: `planMode: true` and no path field offers ExitPlanMode.
+  it('planMode with no path field offers ExitPlanMode, and the product-files tools are absent', async () => {
+    await run({ planMode: true });
+    expect(capturedOptions?.permissionMode).toBe('bypassPermissions');
+    const tools = capturedOptions?.tools as string[];
+    expect(tools).toContain('ExitPlanMode');
+    expect(tools).toContain('EnterPlanMode');
+    for (const t of PRODUCT_FILES) {
+      expect(tools, t).not.toContain(t);
+    }
+  });
+
+  it('file-read denied with autoApproveTools [SendUserMessage] leaves SendUserMessage absent', async () => {
+    await run({ disallowedToolGroups: ['file-read'], autoApproveTools: ['SendUserMessage'] });
+    expect(capturedOptions?.tools as string[]).not.toContain('SendUserMessage');
+    expect(capturedOptions?.disallowedTools as string[]).toContain('SendUserMessage');
+    expect((capturedOptions?.allowedTools as string[] | undefined) ?? []).not.toContain('SendUserMessage');
+  });
+
+  it('keepToolGroups without product-files, no path-scope, denies the four tools through the complement', async () => {
+    await run({ keepToolGroups: ['shell', 'skills', 'file-read', 'file-write', 'web', 'delegation'] });
+    expect(capturedOptions?.permissionMode).toBe('bypassPermissions');
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    for (const t of PRODUCT_FILES) {
+      expect(tools, t).not.toContain(t);
+      expect(deny, t).toContain(t);
+    }
+    // The kept groups stay.
+    expect(tools).toEqual(expect.arrayContaining(['Bash', 'Read', 'Write', 'WebFetch', 'Agent']));
+  });
+
+  it('under soft path-scope with file-write denied, product-files is reported denied by implication, not hidden', async () => {
+    const { probeToolGating } = await import('../tool-groups.js');
+    const reports = probeToolGating('claude-code', ['file-write'], {
+      pathScope: 'soft',
+      pathFields: ['allowedPaths'],
+    });
+    const pf = reports.filter((r) => r.group === 'product-files');
+    expect(pf).toHaveLength(1);
+    expect(pf[0].impliedBy).toEqual(['file-write']);
+    expect(pf[0].restoredBy).toBeUndefined();
+
+    await run({ cwd: '/work', allowedPaths: ['/work/a'], disallowedToolGroups: ['file-write'] });
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    for (const t of PRODUCT_FILES) {
+      expect(tools, t).not.toContain(t);
+      // Denied, not hidden: a hidden group never reaches disallowedTools.
+      expect(deny, t).toContain(t);
+    }
+  });
+});
+
+// The alias map A01's inventory attaches to its identifiers: 12 aliases.
+const ALIASES: Record<string, string> = {
+  BashOutput: 'TaskOutput',
+  AgentOutput: 'TaskOutput',
+  BashOutputTool: 'TaskOutput',
+  AgentOutputTool: 'TaskOutput',
+  KillBash: 'TaskStop',
+  KillShell: 'TaskStop',
+  Task: 'Agent',
+  ListPeers: 'ListAgents',
+  Brief: 'SendUserMessage',
+  ListMcpResources: 'ListMcpResourcesTool',
+  ReadMcpResource: 'ReadMcpResourceTool',
+  ReadMcpResourceDir: 'ReadMcpResourceDirTool',
+};
+
+describe('claude-code built-in inventory — identifiers per group (A01 Tool inventory classification)', () => {
+  it('counts 52 identifiers plus 12 aliases — shell 5, skills 1, 64 names', async () => {
+    const { claudeCodeKnownBuiltins, CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
+    const all = claudeCodeKnownBuiltins();
+    expect(all).toHaveLength(64);
+    expect(Object.keys(ALIASES)).toHaveLength(12);
+    for (const [alias, id] of Object.entries(ALIASES)) {
+      expect(all, alias).toContain(alias);
+      expect(all, id).toContain(id);
+    }
+    const identifiers = (names: readonly string[]) => names.filter((n) => !(n in ALIASES));
+    expect(identifiers(all)).toHaveLength(52);
+    const sizes = Object.fromEntries(
+      ALL_TOOL_GROUPS.map((g) => [g, identifiers(CLAUDE_CODE_TOOL_GROUPS[g]).length]),
+    );
+    expect(sizes).toEqual({
+      shell: 5,
+      skills: 1,
+      'file-read': 4,
+      'file-write': 6,
+      web: 2,
+      delegation: 3,
+      orchestration: 2,
+      'product-surface': 10,
+      'product-files': 4,
+      'mcp-resources': 4,
+    });
+    // An alias sits in its identifier's group.
+    for (const [alias, id] of Object.entries(ALIASES)) {
+      const groupOf = (n: string) => ALL_TOOL_GROUPS.find((g) => CLAUDE_CODE_TOOL_GROUPS[g].includes(n));
+      expect(groupOf(alias), alias).toBe(groupOf(id));
+    }
+  });
+});
+
+describe('claude-code reach table (A01 reach columns, M15 hiding rule)', () => {
+  it('lists every grouped and core name, never an adapter-suppressed one', async () => {
+    const { CLAUDE_CODE_REACH, claudeCodeKnownBuiltins } = await import('./claude-code.js');
+    const expected = claudeCodeKnownBuiltins().filter((n) => !SUPPRESSED.includes(n));
+    expect(Object.keys(CLAUDE_CODE_REACH).sort()).toEqual([...expected].sort());
+    expect(Object.keys(CLAUDE_CODE_REACH)).toHaveLength(60);
+  });
+
+  it('an alias carries its identifier\'s classes', async () => {
+    const { CLAUDE_CODE_REACH } = await import('./claude-code.js');
+    for (const [alias, id] of Object.entries(ALIASES)) {
+      expect(CLAUDE_CODE_REACH[alias], alias).toEqual(CLAUDE_CODE_REACH[id]);
+    }
+  });
+
+  it('unconfinable at soft: Bash, Monitor, REPL, Skill, Workflow, RemoteTrigger and product-files; at hard: Workflow, RemoteTrigger and product-files', async () => {
+    const { CLAUDE_CODE_REACH } = await import('./claude-code.js');
+    const unconfinable = (s: 'soft' | 'hard') =>
+      Object.entries(CLAUDE_CODE_REACH)
+        .filter(([, r]) => r[s] === 'unconfinable')
+        .map(([n]) => n)
+        .sort();
+    const productFiles = ['Artifact', 'Brief', 'DesignSync', 'Projects', 'SendUserMessage'];
+    expect(unconfinable('soft')).toEqual(
+      [...productFiles, 'Bash', 'Monitor', 'REPL', 'RemoteTrigger', 'Skill', 'Workflow'].sort(),
+    );
+    expect(unconfinable('hard')).toEqual([...productFiles, 'RemoteTrigger', 'Workflow'].sort());
+    // The OS sandbox bounds what permission rules cannot.
+    for (const n of ['Bash', 'Monitor', 'REPL', 'Skill']) {
+      expect(CLAUDE_CODE_REACH[n], n).toEqual({ soft: 'unconfinable', hard: 'path-ruled' });
+    }
+  });
+
+  it('the file tools are path-ruled at both strengths; the worktree tools are none', async () => {
+    const { CLAUDE_CODE_REACH } = await import('./claude-code.js');
+    for (const n of ['Read', 'Grep', 'Glob', 'NotebookRead', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit']) {
+      expect(CLAUDE_CODE_REACH[n], n).toEqual({ soft: 'path-ruled', hard: 'path-ruled' });
+    }
+    for (const n of ['EnterWorktree', 'ExitWorktree', 'TaskOutput', 'TaskStop', 'WebFetch', 'Agent', 'SendMessage']) {
+      expect(CLAUDE_CODE_REACH[n], n).toEqual({ soft: 'none', hard: 'none' });
+    }
+  });
+
+  it('NotebookEdit is path-ruled at both strengths (Edit(…) bounds it, live 2026-12-27)', async () => {
+    const { CLAUDE_CODE_REACH } = await import('./claude-code.js');
+    expect(CLAUDE_CODE_REACH.NotebookEdit).toEqual({ soft: 'path-ruled', hard: 'path-ruled' });
+  });
+
+  it('under soft path-scope ClaudeDesign is offered and callable through a by-name allow rule', async () => {
+    await run({ cwd: '/work', allowedPaths: ['/work/a'] });
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    expect(capturedOptions?.tools as string[]).toContain('ClaudeDesign');
+    const settings = capturedOptions?.settings as { permissions: { allow: string[] } };
+    expect(settings.permissions.allow).toContain('ClaudeDesign');
+  });
+
+  it('product-surface is none at both strengths; product-files is unconfinable at both', async () => {
+    const { CLAUDE_CODE_REACH, CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
+    expect(CLAUDE_CODE_REACH.ClaudeDesign).toEqual({ soft: 'none', hard: 'none' });
+    for (const n of ['SendUserMessage', 'Brief', 'DesignSync', 'Projects', 'Artifact']) {
+      expect(CLAUDE_CODE_REACH[n], n).toEqual({ soft: 'unconfinable', hard: 'unconfinable' });
+    }
+    for (const n of CLAUDE_CODE_TOOL_GROUPS['product-surface']) {
+      expect(CLAUDE_CODE_REACH[n].soft, n).toBe('none');
+    }
+  });
+
+  it('the groups holding an unconfinable identifier are exactly the groups pathScopeHiddenGroups hides', async () => {
+    const { CLAUDE_CODE_REACH, CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
+    const { pathScopeHiddenGroups, CLAUDE_CODE_RESTORABLE_IDENTIFIERS } = await import('../tool-groups.js');
+    for (const s of ['soft', 'hard'] as const) {
+      const fromTable = ALL_TOOL_GROUPS.filter((g) =>
+        CLAUDE_CODE_TOOL_GROUPS[g].some((n) => CLAUDE_CODE_REACH[n][s] === 'unconfinable'),
+      );
+      expect(pathScopeHiddenGroups('claude-code', s), s).toEqual(fromTable);
+      for (const g of fromTable) {
+        expect(CLAUDE_CODE_RESTORABLE_IDENTIFIERS[g], g).toEqual(CLAUDE_CODE_TOOL_GROUPS[g]);
+      }
+    }
+  });
+
+  it('claudeCodeReachClass answers undefined for a name missing from the table', async () => {
+    const { claudeCodeReachClass } = await import('./claude-code.js');
+    expect(claudeCodeReachClass('Bash', 'soft')).toBe('unconfinable');
+    expect(claudeCodeReachClass('Bash', 'hard')).toBe('path-ruled');
+    expect(claudeCodeReachClass('SomeFutureBuiltin', 'soft')).toBeUndefined();
+    expect(claudeCodeReachClass('ScheduleWakeup', 'soft')).toBeUndefined();
+    expect(claudeCodeReachClass('constructor', 'soft')).toBeUndefined();
+  });
+
+  it('under path-scope the residual list is built with no deny, omits the hidden groups and blocks unknown names', async () => {
+    const { buildClaudeCodeToolPolicy, CLAUDE_CODE_REACH } = await import('./claude-code.js');
+    const soft = buildClaudeCodeToolPolicy([], { hiddenGroups: ['shell', 'skills', 'orchestration'], restored: [] })!;
+    expect(soft).toBeDefined();
+    expect(soft.deny).toEqual([]);
+    for (const t of ['Bash', 'Monitor', 'REPL', 'TaskOutput', 'Skill', 'Workflow', 'RemoteTrigger']) {
+      expect(soft.allow, t).not.toContain(t);
+    }
+    expect(soft.allow).toEqual(expect.arrayContaining(['Read', 'WebFetch', 'Agent', 'ToolSearch', 'ExitPlanMode']));
+    expect(soft.allow.every((t) => t in CLAUDE_CODE_REACH)).toBe(true);
+    expect(soft.allow).not.toContain('SomeFutureBuiltin');
+
+    const hard = buildClaudeCodeToolPolicy([], { hiddenGroups: ['orchestration'], restored: [] })!;
+    expect(hard.allow).toContain('Bash');
+    expect(hard.allow).toContain('Skill');
+    expect(hard.allow).not.toContain('Workflow');
+    expect(hard.deny).toEqual([]);
+  });
+
+  it('restores only the named identifier of a hidden group, never a denied one', async () => {
+    const { buildClaudeCodeToolPolicy } = await import('./claude-code.js');
+    const p = buildClaudeCodeToolPolicy(['web', 'orchestration'], {
+      hiddenGroups: ['shell', 'skills'],
+      restored: ['Skill', 'WebFetch', 'Workflow'],
+    })!;
+    expect(p.allow).toContain('Skill');
+    expect(p.allow).not.toContain('Bash');
+    expect(p.allow).not.toContain('WebFetch');
+    expect(p.allow).not.toContain('Workflow');
+    // The deny carries the layer-1 groups only, never a hidden identifier.
+    expect(p.deny).toEqual(expect.arrayContaining(['WebFetch', 'WebSearch', 'Workflow', 'RemoteTrigger']));
+    expect(p.deny).not.toContain('Bash');
+    expect(p.deny).not.toContain('Skill');
   });
 });
 

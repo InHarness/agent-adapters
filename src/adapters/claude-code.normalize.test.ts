@@ -2,7 +2,7 @@
 // NormalizedMessage. Pure-function level — no SDK calls.
 
 import { describe, it, expect } from 'vitest';
-import { PLAN_MODE_DENY_GROUPS } from '../tool-groups.js';
+import { PLAN_MODE_DENY_GROUPS, probeToolGating } from '../tool-groups.js';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   normalizeContentBlocks,
@@ -403,11 +403,14 @@ describe('plan-mode residual allow-list (M18 preset)', () => {
 
   // Skill must be present or inline skills materialized as a local plugin can
   // never be opened ("No such tool available: Skill"). Under the plan-mode
-  // preset shell IS denied, and a `shell` deny suppresses Skill — a skill
-  // routinely instructs the model to run shell commands, so leaving it would
-  // reopen the group through the front door. That override is the point.
-  it('suppresses Skill under the preset, because the preset denies shell', () => {
-    expect(plan.allow).not.toContain('Skill');
+  // preset shell IS denied, and `shell ⇒ skills` (M18) denies the `skills`
+  // group — a skill routinely instructs the model to run shell commands, so
+  // leaving it would reopen the shell through the front door. The run's
+  // EFFECTIVE set (what runSession passes) carries the implied `skills`.
+  it('suppresses Skill under the preset, because the preset denies shell and shell implies skills', () => {
+    const effective = probeToolGating('claude-code', [...PLAN_MODE_DENY_GROUPS]).map((r) => r.group);
+    expect(effective).toContain('skills');
+    expect(buildClaudeCodeToolPolicy(effective)!.allow).not.toContain('Skill');
   });
 
   it('keeps Skill available when shell is NOT denied', () => {
@@ -429,15 +432,26 @@ describe('residual allow-list invariant', () => {
     expect(policy.allow.length).toBeGreaterThan(0);
   });
 
-  it('is undefined when nothing is denied, so an ungated run is byte-for-byte unchanged', () => {
+  it('is undefined when nothing is denied and path-scope is not requested, so an ungated run is byte-for-byte unchanged', () => {
     expect(buildClaudeCodeToolPolicy([])).toBeUndefined();
+  });
+
+  it('is built under path-scope even with nothing denied, omitting the hidden groups', () => {
+    const policy = buildClaudeCodeToolPolicy([], { hiddenGroups: ['shell', 'skills', 'orchestration'], restored: [] });
+    expect(policy).toBeDefined();
+    expect(policy!.deny).toEqual([]);
+    expect(policy!.allow).not.toContain('Bash');
+    expect(policy!.allow).not.toContain('Skill');
+    expect(policy!.allow).not.toContain('SomeFutureBuiltinAnthropicShips');
   });
 
   it('never lists a tool as both allowed and denied', () => {
     for (const groups of [['shell'], ['file-read'], ['file-write'], ['web'], [...PLAN_MODE_DENY_GROUPS]] as const) {
-      const policy = buildClaudeCodeToolPolicy([...groups])!;
-      const allow = new Set(policy.allow);
-      for (const denied of policy.deny) expect(allow.has(denied)).toBe(false);
+      for (const pathScope of [undefined, { hiddenGroups: ['shell', 'skills', 'orchestration'] as const, restored: ['Bash', 'Skill'] }]) {
+        const policy = buildClaudeCodeToolPolicy([...groups], pathScope)!;
+        const allow = new Set(policy.allow);
+        for (const denied of policy.deny) expect(allow.has(denied)).toBe(false);
+      }
     }
   });
 });

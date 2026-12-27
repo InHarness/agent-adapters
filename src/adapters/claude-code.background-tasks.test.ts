@@ -1493,3 +1493,81 @@ describe('claude-code — background kinds suppressed per deny group (M17 L2)', 
     expect(events.some((e) => e.type === 'result')).toBe(true);
   });
 });
+
+// --- Background kinds suppressed by path-scope hiding (M17 L2, M15) ---
+
+describe('claude-code — background kinds under path-scope hiding and restoration (M17 L2)', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  let options: Record<string, unknown> | null = null;
+
+  async function run(extra: Parameters<typeof createTestParams>[0]): Promise<UnifiedEvent[]> {
+    const inner = everyBackgroundKindScript();
+    options = null;
+    script = (args) => {
+      options = args.options;
+      return inner(args);
+    };
+    const { ClaudeCodeAdapter } = await import('./claude-code.js');
+    const adapter = new ClaudeCodeAdapter();
+    return drainWithClock(adapter.execute(createTestParams({ streamingInput: true, ...extra })));
+  }
+
+  const SOFT_SCOPE = { cwd: '/tmp/scope-cwd', allowedPaths: ['/tmp/scope-extra'] };
+
+  /** No report about a suppressed kind: the skip is the requested outcome. */
+  function kindWarnings(events: UnifiedEvent[]): UnifiedEvent[] {
+    return events.filter(
+      (e) => e.type === 'warning' && /background|monitor|workflow/i.test((e as { message: string }).message),
+    );
+  }
+
+  it('soft path-scope hides shell and orchestration: no background kind at all, silently', async () => {
+    const events = await run({ ...SOFT_SCOPE });
+    expect(options?.permissionMode).toBe('dontAsk');
+    expect(events.some((e) => e.type.startsWith('background_task_'))).toBe(false);
+    expect(events.some((e) => e.type.startsWith('subagent_'))).toBe(false);
+    expect(heldResultTaskTypes(events)).toBeUndefined();
+    expect(kindWarnings(events)).toEqual([]);
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(events.some((e) => e.type === 'result')).toBe(true);
+  });
+
+  it('restoring Bash brings back the shell kind only — not monitor', async () => {
+    const events = await run({ ...SOFT_SCOPE, autoApproveTools: ['Bash'] });
+    expect(backgroundTaskTypesOf(events, 'background_task_started')).toEqual(['shell']);
+    expect(backgroundTaskTypesOf(events, 'background_task_completed')).toEqual(['shell']);
+    expect(heldResultTaskTypes(events)).toEqual(['shell']);
+    expect(kindWarnings(events)).toEqual([]);
+  });
+
+  it('restoring Bash and Monitor brings back shell and monitor; workflow stays hidden', async () => {
+    const events = await run({ ...SOFT_SCOPE, autoApproveTools: ['Bash', 'Monitor'] });
+    expect(backgroundTaskTypesOf(events, 'background_task_started')).toEqual(['monitor', 'shell']);
+    expect(heldResultTaskTypes(events)).toEqual(['monitor', 'shell']);
+  });
+
+  it('restoring Workflow brings back the workflow kind', async () => {
+    const events = await run({ ...SOFT_SCOPE, autoApproveTools: ['Workflow'] });
+    expect(backgroundTaskTypesOf(events, 'background_task_started')).toEqual(['workflow']);
+    expect(heldResultTaskTypes(events)).toEqual(['workflow']);
+  });
+
+  it('outside soft path-scope Monitor stays available despite the scheduling suppression', async () => {
+    const events = await run({});
+    expect(options?.permissionMode).toBe('bypassPermissions');
+    // The harness scheduling tools are suppressed; Monitor is not among them.
+    const disallowed = options?.disallowedTools as string[];
+    expect(disallowed).toContain('ScheduleWakeup');
+    expect(disallowed).not.toContain('Monitor');
+    const tools = options?.tools as string[] | undefined;
+    if (tools !== undefined) expect(tools).toContain('Monitor');
+    expect(backgroundTaskTypesOf(events, 'background_task_started')).toContain('monitor');
+    expect(heldResultTaskTypes(events)).toContain('monitor');
+  });
+});

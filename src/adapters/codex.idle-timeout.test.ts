@@ -4,7 +4,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { UnifiedEvent } from '../types.js';
-import { AdapterIdleTimeoutError } from '../types.js';
+import { AdapterAbortError, AdapterIdleTimeoutError, AdapterTimeoutError } from '../types.js';
 import { collectEvents } from '../utils.js';
 import { createTestParams } from '../testing/helpers.js';
 
@@ -103,5 +103,40 @@ describe('codex — idleTimeoutMs', () => {
 
     expect(events.filter((e) => e.type === 'error')).toEqual([]);
     expect(events.some((e) => e.type === 'result')).toBe(true);
+  });
+});
+
+// A02 edge case: `timeoutMs` / `abort()` → AdapterTimeoutError / AdapterAbortError,
+// both in the runtime phase.
+describe('codex — timeoutMs and abort()', () => {
+  const silent = () => [{ type: 'thread.started', thread_id: 'T-idle' }, { sleep: 60_000 }, turnCompleted];
+
+  it('timeoutMs expiring ends the run with a runtime AdapterTimeoutError', async () => {
+    currentEvents = silent();
+    const { CodexAdapter } = await import('./codex.js');
+    const events = await collectEvents(new CodexAdapter().execute(createTestParams({ timeoutMs: IDLE_MS })), 10_000);
+
+    const errs = events.filter((e) => e.type === 'error');
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({ phase: 'runtime' });
+    expect((errs[0] as { error: Error }).error).toBeInstanceOf(AdapterTimeoutError);
+    expect(events.some((e) => e.type === 'result')).toBe(false);
+  });
+
+  it('abort() ends the run with a runtime AdapterAbortError', async () => {
+    currentEvents = silent();
+    const { CodexAdapter } = await import('./codex.js');
+    const adapter = new CodexAdapter();
+    const events: UnifiedEvent[] = [];
+    for await (const e of adapter.execute(createTestParams({}))) {
+      events.push(e);
+      if (e.type === 'adapter_ready') setTimeout(() => adapter.abort(), IDLE_MS);
+    }
+
+    const errs = events.filter((e) => e.type === 'error');
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({ phase: 'runtime' });
+    expect((errs[0] as { error: Error }).error).toBeInstanceOf(AdapterAbortError);
+    expect(events.some((e) => e.type === 'result')).toBe(false);
   });
 });

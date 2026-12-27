@@ -106,7 +106,7 @@ How the adapter wires it (`src/adapters/claude-code.ts`):
    - **Model-tool channel**: the model calls `AskUserQuestion` — it is asking the user directly. Adapter builds `UserInputRequest` from the tool input. See "User input — enabler vs bridge" below: the bridge is the `PreToolUse` hook, `canUseTool` only makes the tool exist.
    - **MCP channel**: `options.onElicitation` — an MCP server sent `elicitation/request`. Adapter builds `UserInputRequest` with `source: 'mcp-elicitation'`.
    - Both converge on the single `onUserInput` handler from `RuntimeExecuteParams`.
-3. **`architectureConfig` keys** (`src/adapters/claude-code.ts:121+`):
+3. **`architectureConfig` keys** (the `architectureConfig` read in `runSession`, `src/adapters/claude-code.ts`):
    - `claude_thinking: 'adaptive' | 'enabled'` — thinking mode (auto-converted to `'adaptive'` for Opus 4.6+)
    - `claude_thinking_budget: number` — budget tokens for `'enabled'` mode; ignored for adaptive
    - `claude_thinking_display: 'summarized' | 'omitted'` — controls whether thinking text is returned. Adapter defaults to `'summarized'` for models in `ADAPTIVE_THINKING_ONLY` to undo Opus 4.7's silent `'omitted'` default. (Currently a no-op on Opus 4.7 via SDK 0.2.109 — see troubleshooting recipe.)
@@ -129,7 +129,7 @@ How the adapter wires it (`src/adapters/claude-code.ts`):
     - **Reliable**: when the resumed session's turn history has been persisted to disk and the SDK loads it before the new query runs (the common case after the script that created the session has exited cleanly).
     - **Race-conditioned**: when the resume happens quickly after the original session's `result`, the on-disk session file may not yet reflect the prior turn — the cap looks fresh and the new query succeeds. Don't rely on this; treat it as a flake.
 
-    Recommendation: for resumed calls, omit `maxTurns` or set it generously above the prior turn count. The unified `RuntimeExecuteParams.maxTurns` JSDoc spells out the per-adapter semantics. The adapter passes `params.maxTurns` straight through to `Options.maxTurns` (`src/adapters/claude-code.ts:221`); we deliberately do NOT translate it (e.g. by computing `maxTurns = sdkPriorTurnCount + paramsMaxTurns`) because there is no SDK API to read the loaded session's turn count, and best-effort guessing would silently break consumers who actually want a session-cumulative cap.
+    Recommendation: for resumed calls, omit `maxTurns` or set it generously above the prior turn count. The unified `RuntimeExecuteParams.maxTurns` JSDoc spells out the per-adapter semantics. The adapter passes `params.maxTurns` straight through to `Options.maxTurns` (`src/adapters/claude-code.ts`, grep `maxTurns: params.maxTurns`); we deliberately do NOT translate it (e.g. by computing `maxTurns = sdkPriorTurnCount + paramsMaxTurns`) because there is no SDK API to read the loaded session's turn count, and best-effort guessing would silently break consumers who actually want a session-cumulative cap.
 
 ## User input — enabler vs bridge
 
@@ -198,7 +198,9 @@ options.hooks = {
 - **When it fits**: a single MCP server exposes mixed read/write tools and you need to pick individual ones by name (e.g. allow `search_docs`, deny `delete_document` within the same server).
 - **Cost**: the model sees the full catalog (all built-ins, all MCP tools) and may still attempt `Edit` / `Write` / blocked MCP tools — they fail at the gate and emit a `blocked`-style `tool_result`. Wasted turns, noisier event stream.
 
-**Option B — restrict visibility: `tools` + `disallowedTools`** (adapter default as of this revision)
+**Option B — restrict visibility: `tools` + `disallowedTools`** (the adapter does Option B through M18 tool groups — a residual allow-list of everything not denied — not through a fixed read-only tool list; see "Current adapter choice")
+
+The block below illustrates the SDK mechanism; it is not the adapter's literal config.
 
 ```ts
 options.permissionMode = 'bypassPermissions';
@@ -216,9 +218,11 @@ options.disallowedTools = ['Bash', 'Edit', 'Write', 'NotebookEdit', 'Task'];
 
 `src/adapters/claude-code.ts` maps `params.planMode: true` to **Option B**. `permissionMode: 'plan'` is intentionally **not** used — its "block everything" semantics contradict the `RuntimeExecuteParams.planMode` contract documented in `src/types.ts` (*"read-only tools allowed, writes/edits/shell-mutations blocked"*), which must leave consumer-curated MCP tools executable.
 
-Constants (in `src/adapters/claude-code.ts`):
-- `CLAUDE_CODE_READONLY_BUILTINS` — the `tools` allow-list.
-- `CLAUDE_CODE_MUTATING_BUILTINS` — the `disallowedTools` belt-and-suspenders list.
+Where it lives:
+- `PLAN_MODE_DENY_GROUPS` (`src/tool-groups.ts`) — the tool groups `planMode` denies; `resolveDeniedGroups` expands `planMode: true` into them, together with any consumer-denied groups.
+- `buildClaudeCodeToolPolicy` (`src/adapters/claude-code.ts`) — turns the effective denied groups into the `options.tools` allow-list and the `options.disallowedTools` backstop.
+
+The allow-list is residual: the core tools plus every built-in of each group that is not denied; the built-ins of the denied groups go to `disallowedTools` as belt-and-suspenders.
 
 **If a future requirement needs individual MCP tool filtering** (one server exposing both read and write tools, and only the read ones should execute), switch to **Option A** or introduce a separate param (e.g. `planModeAllowedTools: string[]`) that the adapter turns into a synthesized `PreToolUse` hook. Don't reach for `canUseTool` — it runs after plan mode and cannot override it.
 
@@ -293,7 +297,7 @@ Constants (in `src/adapters/claude-code.ts`):
 ## Delegation, re-entry and cross-session posture (0.9.12)
 
 - `SendMessage` / `ListAgents` (alias `ListPeers`) are **deferred** built-ins — reachable only via `ToolSearch` (`select:SendMessage`), listed in no published SDK catalog. They sit in the `delegation` tool group with `Agent`/`Task`, so any *other* deny-group keeps them in `options.tools`.
-- The built-in inventory (`CLAUDE_CODE_TOOL_GROUPS` + `CLAUDE_CODE_UNGATED_BUILTINS` + `CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS`) is hand-kept. On every pin bump, run the unit drift guard (parses `sdk-tools.d.ts`) **and** the live `sdk-surface-probe` e2e leg 1 (`system:init` tools) — the latter found `DesignSync`, which has no published schema.
+- The built-in inventory — three lists in `src/adapters/claude-code.ts`: `CLAUDE_CODE_TOOL_GROUPS`, `CLAUDE_CODE_CORE_TOOLS` and `CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS`; `claudeCodeKnownBuiltins()` returns their union — is hand-kept. On every pin bump, run the unit drift guard (parses `sdk-tools.d.ts`) **and** the live `sdk-surface-probe` e2e leg 1 (`system:init` tools) — the latter found `DesignSync`, which has no published schema.
 - Soft path-scope (`dontAsk`) pre-approves each consumer MCP server with `mcp__<key normalized to [A-Za-z0-9_-]>__*` in `settings.permissions.allow` — without it `dontAsk` refuses every MCP tool. Never `mcp__*` (CLI skips a server-less wildcard allow) or bare `mcp__<name>` (CLI splits on `__`). The key `workspace` is reserved by the CLI (built-in server with shell/web-fetch): skipped with a warning on every run. (0.10.0)
 - `crossSessionInbound: 'refuse'` is pinned via `options.settings` (a `Settings` key, not a query option), merged with path-scope `permissions`. Visible in `adapter_ready.sdkConfig`.
 - Outbound `SendMessage` is gated by an unconditional **PreToolUse hook** (not `canUseTool` — `bypassPermissions` does not consult it for a tool the mode auto-approves and `dontAsk` refuses before it): `to` must be a task id / ≥6-char unambiguous id prefix / spawn `name` of a subagent this run started. Verified live on 0.3.263. The same hook carries the `AskUserQuestion` bridge predicate when `onUserInput` is wired.

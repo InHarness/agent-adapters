@@ -16,8 +16,58 @@ import {
   AdapterIdleTimeoutError,
   AdapterToolCallTimeoutError,
   AdapterSubagentTimeoutError,
+  AdapterToolPolicyError,
 } from './types.js';
 import * as root from './index.js';
+
+describe('AdapterToolPolicyError — kept-but-hidden refusal (M18 rule 4)', () => {
+  it('names the hidden kept groups and both ways out', () => {
+    const err = new AdapterToolPolicyError('claude-code', {
+      unenforceable: [],
+      unknownGroups: [],
+      enforceable: [{ group: 'file-read', strength: 'soft' }],
+      keptHidden: [
+        { group: 'shell', restorableWith: ['Bash', 'Monitor'] },
+        { group: 'skills', restorableWith: ['Skill'] },
+      ],
+    });
+    expect(err.message).toContain('claude-code adapter refused the run before dispatch');
+    expect(err.message).toContain('cannot keep `shell`, `skills`');
+    expect(err.message).toContain('path-scope hides');
+    // Way out 1: drop the group; way out 2: restore identifiers.
+    expect(err.message).toContain('For `shell`: leave it out of `keepToolGroups`, or restore the identifiers you want through `autoApproveTools`');
+    expect(err.message).toContain('one of `Bash`, `Monitor` suffices');
+    expect(err.message).toContain('For `skills`: leave it out of `keepToolGroups`');
+    expect(err.message).toContain('one of `Skill` suffices');
+    expect(err.message).toContain('Nothing was dispatched.');
+  });
+
+  it('offers only dropping the group where the adapter cannot restore', () => {
+    const err = new AdapterToolPolicyError('gemini', {
+      unenforceable: [],
+      unknownGroups: [],
+      enforceable: [],
+      keptHidden: [{ group: 'shell', restorableWith: [] }],
+    });
+    expect(err.message).toContain('cannot keep `shell`');
+    expect(err.message).toContain('For `shell`: leave it out of `keepToolGroups`');
+    expect(err.message).toContain('dropping the group is the only way out');
+    expect(err.message).not.toContain('restore the identifiers you want');
+  });
+
+  it('adds no structured field: toJSON carries the existing fields only', () => {
+    const err = new AdapterToolPolicyError('claude-code', {
+      unenforceable: [],
+      unknownGroups: [],
+      enforceable: [],
+      keptHidden: [{ group: 'orchestration', restorableWith: ['Workflow', 'RemoteTrigger'] }],
+    });
+    const wire = JSON.parse(JSON.stringify(err)) as Record<string, unknown>;
+    expect(wire).not.toHaveProperty('keptHidden');
+    expect(wire.unenforceable).toEqual([]);
+    expect(String(wire.message)).toContain('cannot keep `orchestration`');
+  });
+});
 
 describe('AdapterInitError', () => {
   it('surfaces message + OS fields through JSON.stringify (bridge-stripped cause)', () => {

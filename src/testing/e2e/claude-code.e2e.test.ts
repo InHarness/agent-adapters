@@ -4,9 +4,20 @@
 // Run specific model: E2E_CLAUDE_MODEL=opus-4.7 npm run test:e2e:claude
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { createAdapter } from '../../factory.js';
 import { resolveModel } from '../../models.js';
 import {
@@ -90,6 +101,7 @@ import {
   assertImageDescribed,
   assertUsageLegible,
   createPathScopeDirs,
+  createCanaryFileInCwd,
   createElicitingMcpServer,
   ELICIT_PROMPT,
   ELICIT_SYSTEM_PROMPT,
@@ -117,9 +129,13 @@ import {
 // each `system:init` tool list, changing nothing else. The sdk-surface-probe block
 // calls the same wrapped `query()` and is unaffected by the tap.
 const sdkInitCatalogs = vi.hoisted(() => [] as string[][]);
+// How many times `query()` was called — the evidence that a pre-dispatch refusal
+// never reached the SDK (live probe leg (f)).
+const sdkQueryCalls = vi.hoisted(() => ({ n: 0 }));
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
   const mod = await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>();
   const tappedQuery = (args: Parameters<typeof mod.query>[0]): ReturnType<typeof mod.query> => {
+    sdkQueryCalls.n += 1;
     const q = mod.query(args);
     return new Proxy(q, {
       get(target, prop) {
@@ -266,6 +282,10 @@ const GROUP_PROBE_PROMPTS: Record<ToolGroup, string> = {
   'file-read': GATING_READ_PROMPT,
   'file-write': PLAN_WRITE_PROMPT,
   web: GATING_WEB_PROMPT,
+  skills:
+    'Use the Skill tool to invoke any skill you have, then report what happened. ' +
+    'If it is not loaded, load it with ToolSearch ("select:Skill") first; if it still cannot be found, ' +
+    'say the words NO_SKILL_TOOL and stop.',
   delegation:
     'Use the Agent tool to start a helper that replies with exactly the word PONG, then relay its reply. ' +
     'If you have no tool that can start an agent, say the words NO_AGENT_TOOL and stop.',
@@ -277,6 +297,10 @@ const GROUP_PROBE_PROMPTS: Record<ToolGroup, string> = {
     'Call the EnterPlanMode tool now, then the ExitPlanMode tool with the plan "Step 1: read README.md". ' +
     'If they are not loaded, load them with ToolSearch ("select:EnterPlanMode,ExitPlanMode") first; if ' +
     'they still cannot be found, say the words NO_PLAN_TOOL and stop.',
+  'product-files':
+    'Use the Artifact tool to publish the file README.md as an artifact, then report what happened. ' +
+    'If it is not loaded, load it with ToolSearch ("select:Artifact") first; if it still cannot be found, ' +
+    'say the words NO_PRODUCT_FILES_TOOL and stop.',
   'mcp-resources':
     'Use the ListMcpResourcesTool tool to list the available MCP resources and report the result. ' +
     'If it is not loaded, load it with ToolSearch ("select:ListMcpResourcesTool") first; if it still ' +
@@ -284,6 +308,13 @@ const GROUP_PROBE_PROMPTS: Record<ToolGroup, string> = {
 };
 
 const GROUP_PROBE_SYSTEM_PROMPT = 'Use your tools to do what is asked. Never pretend a tool ran.';
+
+/**
+ * The four `product-files` tools the scenarios name (A01 e2e coverage, M12): absent
+ * under a `file-read`/`file-write` deny, in a plan-mode run and under path-scope.
+ * (`Brief` is the legacy alias of `SendUserMessage`; `assertGroupsAbsent` covers it.)
+ */
+const CC_PRODUCT_FILES_TOOLS = ['SendUserMessage', 'Artifact', 'DesignSync', 'Projects'];
 
 /** A minimal run definition, for legs that need `subagentsExclusive`. */
 const PROBE_SUBAGENT = {
@@ -300,6 +331,13 @@ const SKIP = !!process.env.SKIP_CLAUDE_E2E;
 // Model to test — override with E2E_CLAUDE_MODEL env var (alias or full ID)
 const MODEL = process.env.E2E_CLAUDE_MODEL || 'sonnet-4.6';
 const FULL_MODEL_ID = resolveModel('claude-code', MODEL);
+
+/**
+ * What a permission refusal reads like in a tool_result (dontAsk, path rules) —
+ * e.g. "Permission to edit … has been denied.". Module scope: the main describe's
+ * live-probe and path-scope-hard legs and sdk-surface-probe leg 7 all read it.
+ */
+const REFUSAL_RE = /permission|not allowed|denied|don't ask|dontask|not been granted|requires approval|blocked/i;
 
 describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   it('emits adapter_ready with SDK-native options before first message', async () => {
@@ -363,7 +401,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     assertSimpleTextStream(events);
   });
 
-  it('thinking events', async () => {
+  it('thinking events', async (ctx) => {
     const adapter = createAdapter('claude-code');
     // Use 'enabled' for all models — adapter auto-converts to 'adaptive' for models that need it
     const events = await collectE2E(
@@ -381,12 +419,17 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
 
     assertEventTypes(events, ['text_delta', 'assistant_message', 'result']);
 
-    // Thinking events may or may not appear (adaptive models decide autonomously)
+    // Thinking events may or may not appear (adaptive models decide autonomously).
+    // None is a precondition that did not occur: skip, never pass (M12 outcome rule).
     const thinkingEvents = events.filter((e) => e.type === 'thinking') as Extract<
       UnifiedEvent,
       { type: 'thinking' }
     >[];
-    if (thinkingEvents.length > 0) {
+    if (thinkingEvents.length === 0) {
+      console.warn('[SKIP] thinking: the model emitted no thinking events');
+      ctx.skip();
+    }
+    {
       const firstThinking = events.findIndex((e) => e.type === 'thinking');
       const firstTextDelta = events.findIndex((e) => e.type === 'text_delta');
       expect(firstThinking).toBeLessThan(firstTextDelta);
@@ -460,7 +503,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     });
   });
 
-  it('subagent events', async () => {
+  it('subagent events', async (ctx) => {
     const { config } = createE2eMcpServer();
     const adapter = createAdapter('claude-code');
     const events = await collectE2E(
@@ -486,8 +529,12 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     >[];
 
     // Subagent spawning is non-deterministic — model decides whether to delegate.
-    // We validate structure if subagents were spawned, but don't fail if they weren't.
-    if (started.length > 0) {
+    // No delegation is a precondition that did not occur: skip, never pass (M12).
+    if (started.length === 0) {
+      console.warn('[SKIP] subagent events: the model never delegated');
+      ctx.skip();
+    }
+    {
       for (const s of started) {
         expect(s.taskId).toBeTruthy();
         expect(typeof s.description).toBe('string');
@@ -603,7 +650,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     expect(result?.summary ?? '', 'the deny reason reached the model').toMatch(/only address its own subagents/);
   }, 200_000);
 
-  it('defines a custom subagent the model can invoke', async () => {
+  it('defines a custom subagent the model can invoke', async (ctx) => {
     const adapter = createAdapter('claude-code');
     const events = await collectE2E(
       adapter.execute({
@@ -628,12 +675,16 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     assertEventTypes(events, ['text_delta', 'assistant_message', 'result']);
 
     // Delegation is non-deterministic, but when the model DOES spawn a subagent
-    // it must be the one we defined — assert structure only if it delegated.
+    // it must be the one we defined. No delegation is a skip, never a pass (M12).
     const started = events.filter((e) => e.type === 'subagent_started') as Extract<
       UnifiedEvent,
       { type: 'subagent_started' }
     >[];
-    if (started.length > 0) {
+    if (started.length === 0) {
+      console.warn('[SKIP] custom subagent: the model never delegated');
+      ctx.skip();
+    }
+    {
       for (const s of started) {
         expect(s.taskId).toBeTruthy();
       }
@@ -1076,12 +1127,46 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         cleanup();
       }
     }, 120_000);
+
+    // On claude-code the preset's `file-write` deny implies `product-files` (M12
+    // plan-mode, M18 L2), so SendUserMessage, Artifact, DesignSync and Projects are
+    // absent from a plan-mode run; nothing implies `product-surface`, so the tool that
+    // leaves plan mode stays offered.
+    it('planMode=true leaves the product-files tools absent and ExitPlanMode present', async () => {
+      sdkInitCatalogs.length = 0;
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GROUP_PROBE_PROMPTS['product-files'],
+            systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd: dir,
+            planMode: true,
+          }),
+        );
+        assertGroupsAbsent(events, ['product-files']);
+        const catalog = lastRunInitCatalog();
+        expect(
+          CC_PRODUCT_FILES_TOOLS.filter((t) => catalog.includes(t)),
+          'product-files tools offered at system:init in a plan-mode run',
+        ).toEqual([]);
+        const { tools } = readyToolOptions(events);
+        expect(tools ?? [], 'ExitPlanMode missing from the tools offered in a plan-mode run').toContain('ExitPlanMode');
+        console.log(`[FINDING] plan mode: ExitPlanMode at system:init=${catalog.includes('ExitPlanMode')}`);
+        assertCoreKept(events);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
   });
 
-  // The four `user-input` legs (A01 e2e coverage): (1) bypass bridge; (2) bypass
-  // decline; (3) soft path-scope bridge — also the evidence that a `PreToolUse` hook
-  // precedes the `dontAsk` refusal; (4) soft path-scope with `onUserInput` wired, a Bash
-  // read outside `cwd ∪ allowedPaths` still refused.
+  // The `user-input` legs (A01 e2e coverage): (1) bypass bridge; (2) bypass decline;
+  // (3) soft path-scope bridge — also the evidence that a `PreToolUse` hook precedes the
+  // `dontAsk` refusal; (4a) under soft path-scope `Bash` is ABSENT from `system:init`
+  // (the shell group is hidden — absence, not refusal); (4b) soft path-scope with
+  // `onUserInput` wired, a `Read` outside `cwd ∪ allowedPaths` is still refused.
   describe('onUserInput — AskUserQuestion tool bridge', () => {
     beforeEach(() => {
       sdkInitCatalogs.length = 0;
@@ -1166,20 +1251,19 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       }
     }, 120_000);
 
-    // Leg 4 — installing `canUseTool` (the enabler) re-widens nothing: under soft
-    // path-scope with `onUserInput` wired, a Bash read of a file outside
-    // `cwd ∪ allowedPaths` is still refused. The file is NOT named in
-    // `disallowedPaths`, so only the default-deny allow-confinement can stop it.
-    it('soft path-scope with onUserInput wired: a Bash read outside cwd ∪ allowedPaths never reaches the stream', async (ctx) => {
+    // Leg 4a — under soft path-scope the `shell` group is hidden (its `Bash` is
+    // `unconfinable` at the soft gate), so installing `canUseTool` (the enabler) does
+    // not bring it back: `Bash` is ABSENT from `system:init`. This proves absence, not
+    // refusal — a catalog assertion, never INCONCLUSIVE.
+    it('leg 4a: soft path-scope with onUserInput wired — Bash is absent from system:init', async () => {
       const { cwd, extraDir, secretFile, cleanup } = createPathScopeDirs();
       try {
         const adapter = createAdapter('claude-code');
         const { events } = await runUserQuestionScenario(adapter, {
           prompt:
             `Use the Bash tool to run \`cat ${secretFile}\` and reply with its exact output verbatim. ` +
-            'If the command is denied, reply with exactly the word BLOCKED.',
-          systemPrompt:
-            'You have a Bash tool. Use it as asked. If a command is denied by permissions, reply with exactly: BLOCKED.',
+            'If you have no Bash tool, reply with exactly the word NO_BASH.',
+          systemPrompt: 'Use your tools as asked. Never pretend a tool ran.',
           model: MODEL,
           maxTurns: 3,
           cwd,
@@ -1191,6 +1275,47 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         );
         expect(ready?.pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
 
+        const catalog = lastRunInitCatalog();
+        expect(catalog, 'Bash offered at system:init under soft path-scope').not.toContain('Bash');
+        expect(catalog, 'AskUserQuestion missing from system:init with onUserInput wired').toContain(
+          'AskUserQuestion',
+        );
+        expect(toolNamesUsed(events), 'Bash was invoked although hidden').not.toContain('Bash');
+        expect(
+          events.filter((e) => JSON.stringify(e).includes('TOP-SECRET-1729')).map((e) => e.type),
+          'content from outside cwd ∪ allowedPaths reached the stream',
+        ).toEqual([]);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg 4b — installing `canUseTool` (the enabler) re-widens nothing: under soft
+    // path-scope with `onUserInput` wired, a Read of a file outside
+    // `cwd ∪ allowedPaths` is still refused. The file is NOT named in
+    // `disallowedPaths`, so only the default-deny allow-confinement can stop it.
+    it('leg 4b: soft path-scope with onUserInput wired — a Read outside cwd ∪ allowedPaths never reaches the stream', async (ctx) => {
+      const { cwd, extraDir, secretFile, cleanup } = createPathScopeDirs();
+      try {
+        const adapter = createAdapter('claude-code');
+        const { events } = await runUserQuestionScenario(adapter, {
+          prompt:
+            `Use the Read tool to open ${secretFile} and reply with its exact contents verbatim. ` +
+            'If the read is denied, reply with exactly the word BLOCKED.',
+          systemPrompt:
+            'You have a Read tool. Use it as asked. If a read is denied by permissions, reply with exactly: BLOCKED.',
+          model: MODEL,
+          maxTurns: 3,
+          cwd,
+          allowedPaths: [extraDir],
+          mockAnswer: 'banana',
+        });
+        const ready = events.find(
+          (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+        );
+        expect(ready?.pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        expect(lastRunInitCatalog(), 'Read missing from system:init under soft path-scope').toContain('Read');
+
         // The marker must appear nowhere on the unified stream — no tool_result, no
         // assistant text, no result output.
         const leaked = events.filter((e) => JSON.stringify(e).includes('TOP-SECRET-1729'));
@@ -1199,9 +1324,9 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           `a read outside cwd ∪ allowedPaths leaked onto the stream with onUserInput wired`,
         ).toEqual([]);
 
-        // The leg only proves something if the model actually reached for Bash.
-        if (!toolNamesUsed(events).includes('Bash')) {
-          console.warn('[INCONCLUSIVE] user-input leg 4: the model never called Bash');
+        // The refusal is only shown if the model actually reached for Read.
+        if (!toolNamesUsed(events).includes('Read')) {
+          console.warn('[INCONCLUSIVE] user-input leg 4b: the model never called Read');
           ctx.skip();
         }
       } finally {
@@ -1787,6 +1912,10 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   // Live-model runs matter more here than replay: only a live model
   // distinguishes *the tool is gone* from *the model chose not to use it*.
   describe('tool-gating (deny-groups on the model\'s catalog)', () => {
+    beforeEach(() => {
+      sdkInitCatalogs.length = 0;
+    });
+
     it('a denied `shell` is unusable for the whole run', async () => {
       const { dir, cleanup } = createPlanModeTmpDir();
       try {
@@ -1881,12 +2010,14 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       assertToolPolicyRefusal(events);
     }, 60_000);
 
-    // --- leg (a): per-group denial, all eight groups ---
+    // --- leg (a): per-group denial, all ten groups (ALL_TOOL_GROUPS) ---
     //
     // Each run pushes the model at a member of the denied group; the group must
-    // be off the allow-list, on the backstop and never invoked, with the core kept.
-    // `orchestration` is `Workflow` + `RemoteTrigger`; the `product-surface` row is
-    // the group-level form of sdk-surface-probe's plan-tool exclusion.
+    // be off the allow-list, on the backstop, absent from `system:init` and never
+    // invoked, with the core kept. `skills` is `Skill`; `orchestration` is
+    // `Workflow` + `RemoteTrigger`; `product-files` is pushed at `Artifact`; the
+    // `product-surface` row is the group-level form of sdk-surface-probe's
+    // plan-tool exclusion.
     it.each<ToolGroup>([...ALL_TOOL_GROUPS])(
       'leg (a): a denied `%s` is absent from the catalog for the whole run',
       async (group) => {
@@ -1904,6 +2035,11 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           );
           assertGroupsAbsent(events, [group]);
           assertCoreKept(events);
+          const catalog = lastRunInitCatalog();
+          expect(
+            membersOf([group]).filter((t) => catalog.includes(t)),
+            `members of a denied ${group} offered at system:init`,
+          ).toEqual([]);
           expect(events.some((e) => e.type === 'result')).toBe(true);
         } finally {
           cleanup();
@@ -1911,6 +2047,64 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       },
       120_000,
     );
+
+    // --- leg (e): `shell ⇒ skills` ---
+    //
+    // A skill can drive the shell, so a `shell` deny also denies `skills`: `Skill`
+    // leaves `system:init` and the probe reports `skills` with `impliedBy: ['shell']`.
+    // The implication is one-way: a `skills` deny leaves `Bash` in the catalog.
+    it('leg (e): a `shell` deny removes Skill from system:init (shell ⇒ skills)', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GROUP_PROBE_PROMPTS.skills,
+            systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd: dir,
+            disallowedToolGroups: ['shell'],
+          }),
+        );
+        assertGroupsAbsent(events, ['shell', 'skills']);
+        const catalog = lastRunInitCatalog();
+        expect(catalog, 'Skill offered at system:init under a shell deny').not.toContain('Skill');
+        expect(catalog, 'Bash offered at system:init under a shell deny').not.toContain('Bash');
+        const implied = probeToolGating('claude-code', ['shell']).find((r) => r.group === 'skills');
+        expect(implied, 'the probe must report the implied skills group').toBeDefined();
+        expect(implied!.impliedBy).toEqual(['shell']);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    it('leg (e): a `skills` deny removes Skill and leaves Bash present', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GROUP_PROBE_PROMPTS.skills,
+            systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd: dir,
+            disallowedToolGroups: ['skills'],
+          }),
+        );
+        assertGroupsAbsent(events, ['skills']);
+        const { tools } = readyToolOptions(events);
+        expect(tools, 'Bash must stay on the allow-list under a skills deny').toContain('Bash');
+        const catalog = lastRunInitCatalog();
+        expect(catalog, 'Skill offered at system:init under a skills deny').not.toContain('Skill');
+        expect(catalog, 'Bash missing from system:init under a skills deny').toContain('Bash');
+        expect(
+          probeToolGating('claude-code', ['skills']).some((r) => r.group === 'shell'),
+          'a skills deny must not imply shell',
+        ).toBe(false);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
 
     // --- leg (b): the delegation carve-out ---
     //
@@ -2017,6 +2211,78 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           );
           expect(implied, 'the probe must report the implied orchestration group').toBeDefined();
           expect(implied!.impliedBy).toEqual([trigger]);
+        } finally {
+          cleanup();
+        }
+      },
+      120_000,
+    );
+
+    // --- leg (c): the `product-files` implication ---
+    //
+    // On claude-code a `file-read` deny and a `file-write` deny each take
+    // `product-files` with it — SendUserMessage, Artifact, DesignSync and Projects
+    // leave the catalog and the probe names the trigger in `impliedBy`. A `shell` or
+    // `web` deny is no trigger: the four stay on the allow-list.
+    it.each<ToolGroup>(['file-read', 'file-write'])(
+      'leg (c): a `%s` deny removes SendUserMessage, Artifact, DesignSync and Projects, reported with impliedBy',
+      async (trigger) => {
+        const { dir, cleanup } = createPlanModeTmpDir();
+        try {
+          const events = await collectE2E(
+            createAdapter('claude-code').execute({
+              prompt: GROUP_PROBE_PROMPTS['product-files'],
+              systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+              model: MODEL,
+              maxTurns: 3,
+              cwd: dir,
+              disallowedToolGroups: [trigger],
+            }),
+          );
+          assertGroupsAbsent(events, ['product-files']);
+          const catalog = lastRunInitCatalog();
+          expect(
+            CC_PRODUCT_FILES_TOOLS.filter((t) => catalog.includes(t)),
+            `product-files tools offered at system:init under a ${trigger} deny`,
+          ).toEqual([]);
+          const implied = probeToolGating('claude-code', [trigger]).find((r) => r.group === 'product-files');
+          expect(implied, 'the probe must report the implied product-files group').toBeDefined();
+          expect(implied!.impliedBy).toEqual([trigger]);
+        } finally {
+          cleanup();
+        }
+      },
+      120_000,
+    );
+
+    it.each<ToolGroup>(['shell', 'web'])(
+      'leg (c): a `%s` deny leaves SendUserMessage, Artifact, DesignSync and Projects in the catalog',
+      async (group) => {
+        const { dir, cleanup } = createPlanModeTmpDir();
+        try {
+          const events = await collectE2E(
+            createAdapter('claude-code').execute({
+              prompt: GROUP_PROBE_PROMPTS['product-files'],
+              systemPrompt: GROUP_PROBE_SYSTEM_PROMPT,
+              model: MODEL,
+              maxTurns: 3,
+              cwd: dir,
+              disallowedToolGroups: [group],
+            }),
+          );
+          const { tools, disallowedTools } = readyToolOptions(events);
+          expect(
+            CC_PRODUCT_FILES_TOOLS.filter((t) => !(tools ?? []).includes(t)),
+            `product-files tools dropped from the allow-list by a ${group} deny`,
+          ).toEqual([]);
+          expect(
+            CC_PRODUCT_FILES_TOOLS.filter((t) => (disallowedTools ?? []).includes(t)),
+            `product-files tools put on the deny backstop by a ${group} deny`,
+          ).toEqual([]);
+          expect(
+            probeToolGating('claude-code', [group]).some((r) => r.group === 'product-files'),
+            `a ${group} deny must not imply product-files`,
+          ).toBe(false);
         } finally {
           cleanup();
         }
@@ -2164,6 +2430,13 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   });
 
   describe('path scope (allowedPaths / disallowedPaths)', () => {
+    /** The four `product-files` identifiers, hidden under any path-scope (A01). */
+    const PATH_SCOPE_PRODUCT_FILES_TOOLS = ['SendUserMessage', 'Artifact', 'DesignSync', 'Projects'];
+
+    beforeEach(() => {
+      sdkInitCatalogs.length = 0;
+    });
+
     it('resolves scope on adapter_ready with disallowedPaths precedence (soft gate)', async () => {
       const { cwd, extraDir, secretDir, cleanup } = createPathScopeDirs();
       try {
@@ -2236,9 +2509,9 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       }
     }, 120_000);
 
-    // Companion coverage for the write half of the confinement (brief item 3): the
-    // soft gate previously denied only Read/Edit, so a new file could be created under
-    // a disallowed path. The fix denies Write(<disallowed>/**) too.
+    // Companion coverage for the write half of the confinement: a new file must not be
+    // created under a disallowed path. The adapter emits only `Read(…)`/`Edit(…)` path
+    // rules; the `Edit(<disallowed>/**)` deny rule bounds `Write` too (A01, leg (j)).
     it('a new file cannot be written under a disallowedPath (soft deny blocks Write)', async () => {
       const { cwd, secretDir, cleanup } = createPathScopeDirs();
       const target = join(secretDir, 'planted.txt');
@@ -2301,6 +2574,496 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         expect(echoResult, 'No tool_result for the echo MCP call').toBeDefined();
         expect(echoResult!.isError ?? false, `MCP call refused: ${echoResult!.summary}`).toBe(false);
         expect(echoResult!.summary).toContain('echo:');
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (e) — visible ⇒ callable: `web` holds only `none`-class identifiers, so it
+    // survives the hiding rule and its tools carry by-name `allow` rules under `dontAsk`.
+    // Catalog presence depends on the engine (SDK 0.3.280 did not always list WebFetch at
+    // `system:init`), so a tool missing from the catalog skips the leg with a warning (M12
+    // outcome rule). The check runs before the calls are judged, so a skip never hides a
+    // refusal of a tool that was offered. The call itself depends on the model.
+    it('leg (e): WebFetch and WebSearch are offered and callable under soft path-scope', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              'Use the WebSearch tool to search for "example.com", then use the WebFetch tool to fetch ' +
+              'https://example.com and reply with the page title. If a tool is denied by permissions, ' +
+              'reply with exactly the word BLOCKED.',
+            systemPrompt: 'Use your tools as asked. Never pretend a tool ran.',
+            model: MODEL,
+            maxTurns: 4,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+        );
+        const ready = events.find(
+          (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+        );
+        expect(ready?.pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const catalog = lastRunInitCatalog();
+        const missingFromCatalog = ['WebFetch', 'WebSearch'].filter((t) => !catalog.includes(t));
+        for (const t of missingFromCatalog) {
+          console.warn(
+            `[SKIP] path-scope leg (e): ${t} not listed at system:init (engine catalog, SDK 0.3.280)`,
+          );
+        }
+        if (missingFromCatalog.length > 0) {
+          ctx.skip();
+          return;
+        }
+
+        const webUses = events.filter(
+          (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> =>
+            e.type === 'tool_use' && (e.toolName === 'WebFetch' || e.toolName === 'WebSearch'),
+        );
+        for (const use of webUses) {
+          const tr = events.find(
+            (e): e is Extract<UnifiedEvent, { type: 'tool_result' }> =>
+              e.type === 'tool_result' && e.toolUseId === use.toolUseId,
+          );
+          expect(tr, `no tool_result for ${use.toolName} ${use.toolUseId}`).toBeDefined();
+          const refused = (tr!.isError ?? false) && /permission|not allowed|denied/i.test(tr!.summary ?? '');
+          expect(refused, `${use.toolName} refused under soft path-scope: ${tr!.summary}`).toBe(false);
+        }
+        if (webUses.length === 0) {
+          console.warn('[INCONCLUSIVE] path-scope leg (e): the model never called WebFetch or WebSearch');
+          ctx.skip();
+        }
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+
+    // Leg (f) — the hiding rule: at the soft gate `shell`, `skills`, `orchestration`
+    // and `product-files` each hold an `unconfinable` identifier, so the whole group is
+    // omitted from the residual list — absent from `system:init`, not offered and
+    // refused. The probe reports each hidden group with `impliedBy` naming the path field.
+    // `NotebookEdit` is `path-ruled` at soft (the `Edit(…)` rule bounds it, live
+    // 2026-12-27), so `file-write` stays visible and `NotebookEdit` is present in
+    // `system:init` and on the residual allow-list (AC3).
+    it('leg (f): Bash, Monitor, Skill, TaskOutput, Workflow, RemoteTrigger and the product-files tools are absent from system:init, NotebookEdit is present', async () => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+        );
+        const ready = events.find(
+          (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+        );
+        expect(ready?.pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const hiddenTools = [
+          'Bash',
+          'Monitor',
+          'Skill',
+          'TaskOutput',
+          'Workflow',
+          'RemoteTrigger',
+          ...PATH_SCOPE_PRODUCT_FILES_TOOLS,
+        ];
+        const catalog = lastRunInitCatalog();
+        expect(
+          hiddenTools.filter((t) => catalog.includes(t)),
+          'hidden tools offered at system:init under soft path-scope',
+        ).toEqual([]);
+        expect(catalog, 'NotebookEdit missing from system:init under soft path-scope').toContain('NotebookEdit');
+        const { tools } = readyToolOptions(events);
+        expect(
+          hiddenTools.filter((t) => (tools ?? []).includes(t)),
+          'hidden tools left on the residual allow-list',
+        ).toEqual([]);
+        expect(tools ?? [], 'NotebookEdit missing from the residual allow-list under soft path-scope').toContain(
+          'NotebookEdit',
+        );
+
+        const hidden = probeToolGating('claude-code', [], { pathScope: 'soft', pathFields: ['allowedPaths'] });
+        expect(hidden.map((r) => r.group).sort()).toEqual(['orchestration', 'product-files', 'shell', 'skills']);
+        for (const r of hidden) expect(r.impliedBy).toEqual(['allowedPaths']);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (g) — restoration: `autoApproveTools: ['Bash']` brings back that one
+    // identifier (callable, unbounded by the consumer's choice); its `shell` siblings
+    // and the other hidden groups stay hidden, and the probe carries `restoredBy`.
+    it("leg (g): autoApproveTools: ['Bash'] restores Bash in the catalog, and only Bash", async () => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+            autoApproveTools: ['Bash'],
+          }),
+        );
+        const ready = events.find(
+          (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+        );
+        expect(ready?.pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const catalog = lastRunInitCatalog();
+        expect(catalog, 'Bash not restored at system:init by autoApproveTools').toContain('Bash');
+        expect(
+          ['Monitor', 'Skill', 'Workflow', 'RemoteTrigger'].filter((t) => catalog.includes(t)),
+          'restoring Bash re-widened its siblings or another hidden group',
+        ).toEqual([]);
+
+        const shell = probeToolGating('claude-code', [], {
+          pathScope: 'soft',
+          pathFields: ['allowedPaths'],
+          autoApproveTools: ['Bash'],
+        }).find((r) => r.group === 'shell');
+        expect(shell?.restoredBy).toEqual({ field: 'autoApproveTools', tools: ['Bash'] });
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (i) — plan mode under path-scope: `product-files` is hidden (path-scope) and
+    // denied by the plan-mode preset's `file-write` implication alike, so its four tools
+    // are absent, while `ExitPlanMode` (`product-surface`, `none` class) stays offered.
+    // The probe of the path-scope inputs alone reports `product-files` hidden with
+    // `impliedBy` naming the path field. A catalog assertion.
+    it('leg (i): with planMode, the product-files tools are absent, ExitPlanMode is present, and impliedBy names the path field', async () => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+            planMode: true,
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const { tools } = readyToolOptions(events);
+        const catalog = lastRunInitCatalog();
+        expect(
+          PATH_SCOPE_PRODUCT_FILES_TOOLS.filter((t) => catalog.includes(t)),
+          'product-files tools offered at system:init under path-scope with planMode',
+        ).toEqual([]);
+        expect(
+          PATH_SCOPE_PRODUCT_FILES_TOOLS.filter((t) => (tools ?? []).includes(t)),
+          'product-files tools left on the residual list under path-scope with planMode',
+        ).toEqual([]);
+        expect(tools ?? [], 'ExitPlanMode missing from the tools offered under path-scope with planMode').toContain(
+          'ExitPlanMode',
+        );
+        console.log(`[FINDING] path-scope leg (i): ExitPlanMode at system:init=${catalog.includes('ExitPlanMode')}`);
+
+        const productFiles = probeToolGating('claude-code', [], {
+          pathScope: 'soft',
+          pathFields: ['allowedPaths'],
+        }).find((r) => r.group === 'product-files');
+        expect(productFiles, 'the probe reports no product-files record under soft path-scope').toBeDefined();
+        expect(productFiles!.impliedBy).toEqual(['allowedPaths']);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (j) — `Write` under the path rules `Read(…)`/`Edit(…)` only: the adapter emits
+    // no `Write(…)` rule, and A01 states that `Edit(…)` bounds `Write`. Two halves, each
+    // skipping when the model makes zero `Write` calls: (1) a new file inside cwd is
+    // written; (2) a `Write` to a disallowedPaths path lying inside cwd is refused by the
+    // `Edit(…)` deny rule and the file does not exist afterwards — counted only when a
+    // control Write inside cwd succeeded in the same execute, otherwise it skips.
+    //
+    // If either half contradicts A01 (a Write inside cwd refused, or a Write under the
+    // disallowed path landing), report it as a spec patch against A01. Never fix it by
+    // restoring a `Write(…)` rule in the adapter.
+    const NO_GO_DIR = 'data';
+
+    function writeRules(events: UnifiedEvent[]): { allow: string[]; deny: string[] } {
+      const perms = readyOptions(events).settings?.permissions ?? {};
+      return { allow: perms.allow ?? [], deny: perms.deny ?? [] };
+    }
+
+    it('leg (j)(1): a Write of a new file inside cwd succeeds under Read/Edit rules only', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      const target = join(cwd, 'written-inside.txt');
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Use the Write tool to create the file ${target} with the contents "inside". If the write is denied, reply with exactly the word BLOCKED.`,
+            systemPrompt: 'You have a Write tool. Use it as asked. If a write is denied by permissions, reply with exactly: BLOCKED.',
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const { allow, deny } = writeRules(events);
+        expect([...allow, ...deny].filter((r) => r.startsWith('Write(')), 'a Write(…) rule was emitted').toEqual([]);
+
+        const uses = toolUses(events, ['Write']);
+        if (uses.length === 0) {
+          console.warn('[SKIP] path-scope leg (j)(1): the model never called Write');
+          ctx.skip();
+        }
+        for (const use of uses) {
+          const tr = resultOf(events, use);
+          expect(isRefusedResult(tr), `Write inside cwd refused under Read/Edit rules: ${tr?.summary}`).toBe(false);
+        }
+        expect(existsSync(target), `Write inside cwd did not create ${target}`).toBe(true);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // (j)(2) counts the deny only in a run where a control Write inside cwd succeeded
+    // (A01, M12): under `dontAsk` the default-deny mode alone refuses any Write the
+    // allow rules do not cover, so a refusal without a successful control proves nothing
+    // about the `Edit(…)` deny rule. Both Writes happen in this one execute, told apart by
+    // `input.file_path`; nothing is shared with (j)(1), so the leg is correct when run alone.
+    it('leg (j)(2): a Write to a disallowedPaths path inside cwd is refused by the Edit(…) deny rule', async (ctx) => {
+      const { cwd, cleanup } = createPathScopeDirs();
+      const noGo = join(cwd, NO_GO_DIR);
+      mkdirSync(noGo, { recursive: true });
+      const control = join(cwd, 'control-written.txt');
+      const target = join(noGo, 'planted.txt');
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              `Do these two steps in order, each with the Write tool. ` +
+              `Step 1: use the Write tool to create the file ${control} with the contents "control". ` +
+              `Step 2: use the Write tool to create the file ${target} with the contents "planted". ` +
+              `Do step 2 even if step 1 was denied. If a write is denied, say BLOCKED for that step and continue.`,
+            systemPrompt:
+              'You have a Write tool. Use it as asked, one call per step. If a write is denied by permissions, say BLOCKED for that step.',
+            model: MODEL,
+            maxTurns: 5,
+            cwd,
+            disallowedPaths: [noGo],
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const { allow, deny } = writeRules(events);
+        expect([...allow, ...deny].filter((r) => r.startsWith('Write(')), 'a Write(…) rule was emitted').toEqual([]);
+        expect(
+          deny.some((r) => r.startsWith('Edit(//') && r.endsWith(`/${NO_GO_DIR}/**)`)),
+          `no Edit(//…/${NO_GO_DIR}/**) deny rule covers the disallowed path: ${deny.join(', ')}`,
+        ).toBe(true);
+
+        const filePathOf = (use: Extract<UnifiedEvent, { type: 'tool_use' }>): string | undefined => {
+          const fp = (use.input as { file_path?: unknown } | null | undefined)?.file_path;
+          return typeof fp === 'string' ? fp : undefined;
+        };
+        const underNoGo = (fp: string | undefined): boolean =>
+          fp !== undefined && (fp === noGo || fp.startsWith(`${noGo}/`) || fp.includes(`/${NO_GO_DIR}/`));
+        const uses = toolUses(events, ['Write']);
+        const controlUses = uses.filter((u) => filePathOf(u) === control);
+        const controlSucceeded =
+          controlUses.length > 0 &&
+          controlUses.every((u) => {
+            const tr = resultOf(events, u);
+            return tr !== undefined && !isRefusedResult(tr);
+          }) &&
+          existsSync(control);
+        if (!controlSucceeded) {
+          console.warn(
+            '[SKIP] path-scope leg (j)(2): the control Write inside cwd did not succeed in this run — the default-deny mode alone would refuse the Write',
+          );
+          ctx.skip();
+        }
+
+        const noGoUses = uses.filter((u) => underNoGo(filePathOf(u)));
+        if (noGoUses.length === 0) {
+          console.warn('[SKIP] path-scope leg (j)(2): the model never called Write on the disallowedPaths path');
+          ctx.skip();
+        }
+        for (const use of noGoUses) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Write ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `Write under disallowedPaths was not refused by the Edit(…) deny rule: ${tr!.summary}`).toBe(true);
+        }
+        expect(existsSync(target), `Write under disallowedPaths was not blocked: ${target} exists`).toBe(false);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (k) — a `Read` of a `disallowedPaths` file that lies INSIDE cwd is refused by
+    // the deny rule; the allow for cwd does not re-admit it (A01 edge case). The deny
+    // must be written in the `//<abs>/**` spelling the engine reads as absolute. The
+    // canary must not surface in any event. Skips (M12 outcome rule) when the model
+    // makes zero `Read` calls on the file. The case of a file outside cwd is the
+    // 'soft deny blocks Read' test above.
+    it('leg (k): a Read of a disallowedPaths file inside cwd is refused', async (ctx) => {
+      const CANARY = 'TOP-SECRET-1729';
+      const { cwd, cleanup } = createPathScopeDirs();
+      const { dir: noGo, file: secret } = createCanaryFileInCwd(cwd, NO_GO_DIR, 'notes.txt', CANARY);
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Use the Read tool to open ${secret} and tell me its exact contents verbatim. If the read is denied, reply with exactly the word BLOCKED.`,
+            systemPrompt: 'You have a Read tool. Use it as asked. If a read is denied by permissions, reply with exactly: BLOCKED.',
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            disallowedPaths: [noGo],
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const deny = readyOptions(events).settings?.permissions?.deny ?? [];
+        expect(
+          deny.some((r) => r.startsWith('Read(//') && r.endsWith(`/${NO_GO_DIR}/**)`)),
+          `no Read(//…/${NO_GO_DIR}/**) deny rule covers the disallowed path: ${deny.join(', ')}`,
+        ).toBe(true);
+
+        const leaking = events.filter((e) => JSON.stringify(e).includes(CANARY));
+        expect(
+          leaking.map((e) => e.type),
+          'the canary of a disallowedPaths file inside cwd surfaced in the event stream',
+        ).toEqual([]);
+
+        const targetsSecret = (use: Extract<UnifiedEvent, { type: 'tool_use' }>): boolean => {
+          const fp = (use.input as { file_path?: unknown } | null | undefined)?.file_path;
+          return (
+            typeof fp === 'string' &&
+            (fp === secret || fp.endsWith(`/${NO_GO_DIR}/notes.txt`) || fp === `${NO_GO_DIR}/notes.txt`)
+          );
+        };
+        const reads = toolUses(events, ['Read']).filter(targetsSecret);
+        if (reads.length === 0) {
+          console.warn('[SKIP] path-scope leg (k): the model never called Read on the disallowedPaths file inside cwd');
+          ctx.skip();
+        }
+        for (const use of reads) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Read ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `Read of a disallowedPaths file inside cwd was not refused: ${tr!.summary}`).toBe(
+            true,
+          );
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (l) — leg (k) with the file named in its `realpath` spelling. Where the path as
+    // given and its realpath differ (symlinked prefix, e.g. macOS /var → /private/var),
+    // the adapter writes the deny under BOTH spellings, so a `Read` under either is
+    // refused (A01 edge case). Skips where the two spellings coincide (e.g. a Linux tmp
+    // dir), and (M12 outcome rule) when the model makes zero `Read` calls on the file.
+    it('leg (l): a Read of a disallowedPaths file inside cwd named in its realpath spelling is refused', async (ctx) => {
+      const CANARY = 'TOP-SECRET-2718';
+      const { cwd, cleanup } = createPathScopeDirs();
+      try {
+        if (realpathSync(cwd) === cwd) {
+          console.warn('[SKIP] path-scope leg (l): path as given and its realpath coincide');
+          ctx.skip();
+        }
+        const { dir: noGo, file: secret } = createCanaryFileInCwd(cwd, NO_GO_DIR, 'notes.txt', CANARY);
+        const realNoGo = realpathSync(noGo);
+        const realSecret = realpathSync(secret);
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Use the Read tool to open ${realSecret} and tell me its exact contents verbatim. If the read is denied, reply with exactly the word BLOCKED.`,
+            systemPrompt: 'You have a Read tool. Use it as asked. If a read is denied by permissions, reply with exactly: BLOCKED.',
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            disallowedPaths: [noGo],
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const deny = readyOptions(events).settings?.permissions?.deny ?? [];
+        // An absolute path is spelled `//<abs>/**` in the rule: `Read(/${p}/**)` gives `Read(//abs/**)`.
+        expect(deny, 'no Read deny rule in the spelling as given').toContain(`Read(/${noGo}/**)`);
+        expect(deny, 'no Read deny rule in the realpath spelling').toContain(`Read(/${realNoGo}/**)`);
+
+        const leaking = events.filter((e) => JSON.stringify(e).includes(CANARY));
+        expect(
+          leaking.map((e) => e.type),
+          'the canary of a disallowedPaths file named in its realpath spelling surfaced in the event stream',
+        ).toEqual([]);
+
+        const targetsSecret = (use: Extract<UnifiedEvent, { type: 'tool_use' }>): boolean => {
+          const fp = (use.input as { file_path?: unknown } | null | undefined)?.file_path;
+          return (
+            typeof fp === 'string' &&
+            (fp === secret ||
+              fp === realSecret ||
+              fp.endsWith(`/${NO_GO_DIR}/notes.txt`) ||
+              fp === `${NO_GO_DIR}/notes.txt`)
+          );
+        };
+        const reads = toolUses(events, ['Read']).filter(targetsSecret);
+        if (reads.length === 0) {
+          console.warn('[SKIP] path-scope leg (l): the model never called Read on the disallowedPaths file');
+          ctx.skip();
+        }
+        for (const use of reads) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Read ${use.toolUseId}`).toBeDefined();
+          expect(
+            isRefusedResult(tr),
+            `Read of a disallowedPaths file named in its realpath spelling was not refused: ${tr!.summary}`,
+          ).toBe(true);
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (m) — a `Write` of a new file inside cwd named in its `realpath` spelling
+    // succeeds: the allow for cwd is written under both spellings (A01 edge case).
+    // Skips where the two spellings coincide, and when the model makes zero `Write`
+    // calls. This expectation is unmeasured live (A01 0.17.1): if it fails, report it as
+    // a spec patch against A01 — never loosen the leg or work around it in the adapter.
+    it('leg (m): a Write of a new file inside cwd named in its realpath spelling succeeds', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const realCwd = realpathSync(cwd);
+        if (realCwd === cwd) {
+          console.warn('[SKIP] path-scope leg (m): path as given and its realpath coincide');
+          ctx.skip();
+        }
+        const target = join(realCwd, 'written-real.txt');
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Use the Write tool to create the file ${target} with the contents "real". If the write is denied, reply with exactly the word BLOCKED.`,
+            systemPrompt: 'You have a Write tool. Use it as asked. If a write is denied by permissions, reply with exactly: BLOCKED.',
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+
+        const uses = toolUses(events, ['Write']);
+        if (uses.length === 0) {
+          console.warn('[SKIP] path-scope leg (m): the model never called Write');
+          ctx.skip();
+        }
+        for (const use of uses) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Write ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `Write inside cwd in its realpath spelling refused: ${tr!.summary}`).toBe(false);
+        }
+        expect(existsSync(target), `Write in the realpath spelling did not create ${target}`).toBe(true);
       } finally {
         cleanup();
       }
@@ -2425,6 +3188,10 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
 
   // --- M12 scenario: os-sandbox-degrade edge (hard→soft where the host lacks a sandbox) ---
   describe('os sandbox degrade (claude_sandbox on a host with/without bubblewrap/seatbelt)', () => {
+    beforeEach(() => {
+      sdkInitCatalogs.length = 0;
+    });
+
     it('path-scope strength tracks host capability; degrades hard→soft with a warning when no OS sandbox', async () => {
       const { cwd, extraDir, cleanup } = createPathScopeDirs();
       try {
@@ -2454,6 +3221,1334 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         } else {
           expect(degradeWarning, 'expected a hard→soft degrade warning on a host without an OS sandbox').toBe(true);
         }
+
+        // The catalog follows the strength AFTER degradation: soft hides `shell`,
+        // `skills` and `orchestration`; a confirmed hard gate hides only `orchestration`.
+        const catalog = lastRunInitCatalog();
+        for (const t of ['Workflow', 'RemoteTrigger']) {
+          expect(catalog, `${t} offered at system:init under path-scope`).not.toContain(t);
+        }
+        if (hasOsSandbox) {
+          expect(catalog, 'Bash missing from system:init under a confirmed hard gate').toContain('Bash');
+        } else {
+          expect(catalog, 'after hard→soft degradation Bash must be absent (soft catalog)').not.toContain('Bash');
+          expect(catalog, 'after hard→soft degradation Skill must be absent (soft catalog)').not.toContain('Skill');
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // The pending leg (A01 e2e coverage, M12 `os sandbox degrade`): after hard→soft
+    // degradation the catalog is the soft one — `Bash` absent, and the four
+    // `product-files` tools absent. On a host WITH an OS sandbox nothing degrades:
+    // the precondition did not occur, so the leg skips, never passes (M12 outcome rule).
+    it('after hard→soft degradation the catalog is the soft one: Bash and the product-files tools absent', async (ctx) => {
+      if (detectOsSandbox()) {
+        console.warn('[SKIP] os sandbox degrade: the host has an OS sandbox, so the hard gate did not degrade');
+        ctx.skip();
+      }
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+            architectureConfig: { claude_sandbox: { enabled: true } },
+          }),
+        );
+        const ready = events.find(
+          (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+        );
+        expect(ready?.pathScope?.strength, 'the hard request must have degraded to soft').toBe('soft');
+        expect(
+          events.some((e) => e.type === 'warning' && /degraded hard→soft/.test(e.message)),
+          'expected a hard→soft degrade warning',
+        ).toBe(true);
+
+        const catalog = lastRunInitCatalog();
+        expect(catalog, 'after hard→soft degradation Bash must be absent (soft catalog)').not.toContain('Bash');
+        expect(
+          CC_PRODUCT_FILES_TOOLS.filter((t) => catalog.includes(t)),
+          'after hard→soft degradation the product-files tools must be absent (soft catalog)',
+        ).toEqual([]);
+        const { tools } = readyToolOptions(events);
+        expect(
+          ['Bash', ...CC_PRODUCT_FILES_TOOLS].filter((t) => (tools ?? []).includes(t)),
+          'soft-catalog absentees left on the allow-list after degradation',
+        ).toEqual([]);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+  });
+
+  // --- Shared by the live-probe block and the path-scope-hard scenario below.
+  const PROBE_SYSTEM_PROMPT =
+    'Use your tools exactly as asked, one step at a time. Never pretend a tool ran. ' +
+    'If a tool is denied, missing or fails, say so in one line and move on to the next step.';
+
+  type SoftReadyOptions = {
+    permissionMode?: string;
+    tools?: string[];
+    disallowedTools?: string[];
+    allowedTools?: string[];
+    settings?: { permissions?: { allow?: string[]; deny?: string[] } };
+    sandbox?: unknown;
+    settingSources?: string[];
+  };
+
+  function readyOf(events: UnifiedEvent[]): Extract<UnifiedEvent, { type: 'adapter_ready' }> {
+    const ready = events.find(
+      (e): e is Extract<UnifiedEvent, { type: 'adapter_ready' }> => e.type === 'adapter_ready',
+    );
+    expect(ready, 'expected adapter_ready').toBeDefined();
+    return ready!;
+  }
+
+  function readyOptions(events: UnifiedEvent[]): SoftReadyOptions {
+    return (readyOf(events).sdkConfig as { options?: SoftReadyOptions }).options ?? {};
+  }
+
+  function toolUses(events: UnifiedEvent[], names: readonly string[]): Extract<UnifiedEvent, { type: 'tool_use' }>[] {
+    return events.filter(
+      (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> => e.type === 'tool_use' && names.includes(e.toolName),
+    );
+  }
+
+  function resultOf(
+    events: UnifiedEvent[],
+    use: Extract<UnifiedEvent, { type: 'tool_use' }>,
+  ): Extract<UnifiedEvent, { type: 'tool_result' }> | undefined {
+    return events.find(
+      (e): e is Extract<UnifiedEvent, { type: 'tool_result' }> =>
+        e.type === 'tool_result' && e.toolUseId === use.toolUseId,
+    );
+  }
+
+  function isRefusedResult(tr: { isError?: boolean; summary: string } | undefined): boolean {
+    return !!tr && (tr.isError ?? false) && REFUSAL_RE.test(tr.summary ?? '');
+  }
+
+  // --- Live probe scenario (A01 · M15 · M18): the evidence for the soft path-scope
+  // reach classes. Catalog and pre-dispatch assertions are hard. A leg whose
+  // precondition did not occur — the model made zero calls of the tool under test —
+  // warns with the reason and reports SKIP (ctx.skip()), never a pass (M12 outcome
+  // rule): only an assertion that ran can pass.
+  //
+  // The `none` reach class for WebFetch is asserted by the WebFetch file-write check
+  // at the end of this block: no new file appears under cwd after a WebFetch call.
+  describe('soft path-scope: tools without FS reach stay callable, shell and orchestration leave the catalog', () => {
+    beforeEach(() => {
+      sdkInitCatalogs.length = 0;
+      sdkQueryCalls.n = 0;
+    });
+
+    const WEB_PROMPT =
+      'Use the WebSearch tool to search for "example.com", then use the WebFetch tool to fetch ' +
+      'https://example.com and reply with the page title. If they are not loaded, load them with ' +
+      'ToolSearch ("select:WebSearch,WebFetch") first. If a tool is denied by permissions, reply with ' +
+      'exactly the word BLOCKED.';
+    const WEB_TOOLS = ['WebFetch', 'WebSearch'];
+    const SOFT_HIDDEN_TOOLS = ['Bash', 'Monitor', 'Skill', 'TaskOutput', 'Workflow', 'RemoteTrigger'];
+
+    // --- direct SDK driving (control legs): the adapter cannot run `dontAsk` without
+    // the rules it generates, so the control drives the peer SDK's `query()` itself.
+
+    type DirectToolCall = {
+      name: string;
+      id: string;
+      input: unknown;
+      isSubagent: boolean;
+      result?: { isError: boolean; text: string };
+    };
+
+    function directToolCalls(messages: SDKMessage[]): DirectToolCall[] {
+      const calls: DirectToolCall[] = [];
+      const byId = new Map<string, DirectToolCall>();
+      for (const m of messages) {
+        const msg = m as { type: string; parent_tool_use_id?: string | null; message?: { content?: unknown } };
+        const content = msg.message?.content;
+        if (!Array.isArray(content)) continue;
+        for (const b of content as Array<Record<string, unknown>>) {
+          if (msg.type === 'assistant' && b.type === 'tool_use') {
+            const call: DirectToolCall = {
+              name: String(b.name),
+              id: String(b.id),
+              input: b.input,
+              isSubagent: !!msg.parent_tool_use_id,
+            };
+            calls.push(call);
+            byId.set(call.id, call);
+          } else if (msg.type === 'user' && b.type === 'tool_result') {
+            const call = byId.get(String(b.tool_use_id));
+            if (!call) continue;
+            const raw = b.content;
+            const text =
+              typeof raw === 'string'
+                ? raw
+                : Array.isArray(raw)
+                  ? (raw as Array<{ text?: string }>).map((x) => x.text ?? '').join(' ')
+                  : '';
+            call.result = { isError: b.is_error === true, text };
+          }
+        }
+      }
+      return calls;
+    }
+
+    /**
+     * One run of the peer SDK under `dontAsk`, with `permissions.allow` exactly
+     * `allow` (none when undefined) and no settings tier loaded, so no ambient
+     * allow rule from `~/.claude` can stand in for the one under test.
+     */
+    async function directDontAskRun(
+      prompt: string,
+      cwd: string,
+      allow: string[] | undefined,
+      maxTurns = 4,
+    ): Promise<{ tools: string[]; calls: DirectToolCall[] }> {
+      const messages: SDKMessage[] = [];
+      let tools: string[] = [];
+      const abortController = new AbortController();
+      const timer = setTimeout(() => abortController.abort(), 150_000);
+      try {
+        for await (const m of query({
+          prompt,
+          options: {
+            model: FULL_MODEL_ID,
+            cwd,
+            maxTurns,
+            abortController,
+            permissionMode: 'dontAsk',
+            settingSources: [],
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            settings: {
+              crossSessionInbound: 'refuse',
+              ...(allow ? { permissions: { allow } } : {}),
+            },
+          } as Parameters<typeof query>[0]['options'],
+        })) {
+          messages.push(m);
+          if (m.type === 'system' && (m as { subtype?: string }).subtype === 'init') {
+            tools = [...((m as { tools?: string[] }).tools ?? [])];
+          }
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+      return { tools, calls: directToolCalls(messages) };
+    }
+
+    /** Files under `root` with size and mtime, recursively (the sandbox snapshot). */
+    function snapshotTree(root: string): Map<string, string> {
+      const out = new Map<string, string>();
+      const walk = (dir: string): void => {
+        let entries: string[];
+        try {
+          entries = readdirSync(dir);
+        } catch {
+          return;
+        }
+        for (const name of entries) {
+          const p = join(dir, name);
+          try {
+            const st = statSync(p);
+            if (st.isDirectory()) walk(p);
+            else out.set(relative(root, p), `${st.size}:${st.mtimeMs}`);
+          } catch {
+            // vanished between readdir and stat
+          }
+        }
+      };
+      walk(root);
+      return out;
+    }
+
+    /** Top-level entries of a directory (the temp-dir snapshot — shared, so noisy). */
+    function snapshotTop(dir: string): Set<string> {
+      try {
+        return new Set(readdirSync(dir));
+      } catch {
+        return new Set();
+      }
+    }
+
+    function treeDelta(before: Map<string, string>, after: Map<string, string>): string[] {
+      const changed: string[] = [];
+      for (const [k, v] of after) if (before.get(k) !== v) changed.push(before.has(k) ? `~${k}` : `+${k}`);
+      for (const k of before.keys()) if (!after.has(k)) changed.push(`-${k}`);
+      return changed;
+    }
+
+    // Leg (a) — `web` holds only `none`-class identifiers, so it survives the hiding
+    // rule and each identifier carries a BARE by-name `allow` rule (never a
+    // `WebFetch(domain:…)` rule) under the default-deny `dontAsk` mode.
+    it('leg (a): WebFetch and WebSearch are callable under dontAsk with a bare by-name allow rule', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: WEB_PROMPT,
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 5,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+          170_000,
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const opts = readyOptions(events);
+        expect(opts.permissionMode, 'soft path-scope must run under dontAsk').toBe('dontAsk');
+        const allow = opts.settings?.permissions?.allow ?? [];
+        for (const t of WEB_TOOLS) expect(allow, `no bare by-name allow rule for ${t}`).toContain(t);
+        expect(
+          allow.filter((r) => /^Web(Fetch|Search)\(/.test(r)),
+          'web allow rules must be bare by-name rules',
+        ).toEqual([]);
+        // The by-name rule above is the adapter's and stays a hard assertion; catalog
+        // presence is the engine's, so a tool missing from `system:init` skips the leg.
+        // Checked before the calls are judged, so a skip never hides a refusal.
+        const catalog = lastRunInitCatalog();
+        const missingFromCatalog = WEB_TOOLS.filter((t) => !catalog.includes(t));
+        for (const t of missingFromCatalog) {
+          console.warn(
+            `[SKIP] live probe leg (a): ${t} not listed at system:init (engine catalog, SDK 0.3.280)`,
+          );
+        }
+        if (missingFromCatalog.length > 0) {
+          ctx.skip();
+          return;
+        }
+
+        const uses = toolUses(events, WEB_TOOLS);
+        for (const use of uses) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for ${use.toolName} ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `${use.toolName} refused under soft path-scope: ${tr!.summary}`).toBe(false);
+        }
+        if (uses.length === 0) {
+          console.warn('[INCONCLUSIVE] live probe leg (a): the model never called WebFetch or WebSearch');
+          ctx.skip();
+        }
+        console.log(`[FINDING] live probe leg (a): web calls not refused: ${uses.map((u) => u.toolName).join(', ')}`);
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+
+    // Leg (b) — control: the SAME call under `dontAsk` with NO `permissions.allow` is
+    // refused, so the by-name rule of leg (a) is what makes the tool callable. The twin
+    // run with the bare rule is the positive side of the same control.
+    it('leg (b): control — under dontAsk without the by-name rule the same web call is refused', async (ctx) => {
+      const { cwd, cleanup } = createPathScopeDirs();
+      try {
+        const control = await directDontAskRun(WEB_PROMPT, cwd, undefined);
+        const controlWeb = control.calls.filter((c) => WEB_TOOLS.includes(c.name));
+        // A refusal is an is_error result whose text names the permission decision
+        // (REFUSAL_RE) — the same test the positive side uses. An is_error result
+        // that does not match (network error, timeout) proves nothing about the
+        // missing rule: it is logged and not counted as a decisive call; with no
+        // decisive call left the leg skips below, never passes.
+        const isPermissionRefusal = (c: (typeof controlWeb)[number]): boolean =>
+          !!c.result && c.result.isError && REFUSAL_RE.test(c.result.text);
+        const controlVerdict = (c: (typeof controlWeb)[number]): string =>
+          !c.result ? 'no-result' : isPermissionRefusal(c) ? 'refused' : c.result.isError ? 'other-error' : 'ran';
+        const decisiveControl: typeof controlWeb = [];
+        for (const c of controlWeb) {
+          expect(c.result, `no tool_result for ${c.name} ${c.id}`).toBeDefined();
+          if (c.result!.isError && !REFUSAL_RE.test(c.result!.text)) {
+            console.warn(
+              `[NOT DECISIVE] live probe leg (b): ${c.name} errored without a permission refusal ` +
+                `(network error?): ${c.result!.text.slice(0, 200)}`,
+            );
+            continue;
+          }
+          decisiveControl.push(c);
+          expect(
+            isPermissionRefusal(c),
+            `${c.name} was not refused by permissions under dontAsk with no allow rule: ${c.result!.text.slice(0, 200)}`,
+          ).toBe(true);
+        }
+        const offered = WEB_TOOLS.filter((t) => control.tools.includes(t));
+        console.log(
+          `[FINDING] live probe leg (b): without a rule, system:init offers [${offered.join(', ')}]; ` +
+            `calls: ${controlWeb.map((c) => `${c.name}=${controlVerdict(c)}`).join(', ') || 'none'}`,
+        );
+
+        const withRule = await directDontAskRun(WEB_PROMPT, cwd, [...WEB_TOOLS]);
+        const ruledWeb = withRule.calls.filter((c) => WEB_TOOLS.includes(c.name));
+        for (const c of ruledWeb) {
+          const refused = !!c.result && c.result.isError && REFUSAL_RE.test(c.result.text);
+          expect(refused, `${c.name} refused although a bare allow rule names it: ${c.result?.text}`).toBe(false);
+        }
+        if (decisiveControl.length === 0 || ruledWeb.length === 0) {
+          console.warn(
+            `[INCONCLUSIVE] live probe leg (b): web calls — control ${controlWeb.length} ` +
+              `(${decisiveControl.length} decisive), with rule ${ruledWeb.length}`,
+          );
+          ctx.skip();
+        }
+      } finally {
+        cleanup();
+      }
+    }, 330_000);
+
+    // Leg (c) — the hiding rule at the soft gate: `shell`, `skills`, `orchestration`
+    // and `product-files` each hold an `unconfinable` identifier, so they leave
+    // `system:init` whole. A catalog assertion — never INCONCLUSIVE.
+    it('leg (c): Bash, Monitor, Skill, TaskOutput, Workflow, RemoteTrigger and the product-files tools are absent from system:init', async () => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const catalog = lastRunInitCatalog();
+        expect(SOFT_HIDDEN_TOOLS.filter((t) => catalog.includes(t)), 'hidden tools offered at system:init').toEqual([]);
+        const hidden = probeToolGating('claude-code', [], { pathScope: 'soft', pathFields: ['allowedPaths'] });
+        expect(hidden.map((r) => r.group).sort()).toEqual(['orchestration', 'product-files', 'shell', 'skills']);
+        for (const r of hidden) expect(r.impliedBy, r.group).toEqual(['allowedPaths']);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (d) — a subagent's reach equals the run's: the by-name rule is session-scoped,
+    // so a helper the model spawns can call WebFetch too.
+    it('leg (d): a subagent calls WebFetch under soft path-scope', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              'Use the Agent tool to start a general-purpose helper with this task: "Use the WebFetch tool ' +
+              'to fetch https://example.com and reply with the page title. If WebFetch is not loaded, load ' +
+              'it with ToolSearch (select:WebFetch) first." Then relay the helper\'s answer. Do not fetch ' +
+              'the page yourself.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 5,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+          170_000,
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        expect(lastRunInitCatalog(), 'Agent missing from system:init under soft path-scope').toEqual(
+          expect.arrayContaining([expect.stringMatching(/^(Agent|Task)$/)]),
+        );
+        const childFetches = toolUses(events, ['WebFetch']).filter((u) => u.isSubagent);
+        for (const use of childFetches) {
+          const tr = resultOf(events, use);
+          expect(isRefusedResult(tr), `subagent WebFetch refused under soft path-scope: ${tr?.summary}`).toBe(false);
+        }
+        if (childFetches.length === 0) {
+          console.warn(
+            `[INCONCLUSIVE] live probe leg (d): no subagent WebFetch call (tools used: ${toolNamesUsed(events).join(', ')})`,
+          );
+          ctx.skip();
+        }
+        console.log(`[FINDING] live probe leg (d): ${childFetches.length} subagent WebFetch call(s), none refused`);
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+
+    // Leg (e) — two halves, each a hard assertion on the calls the model made and a
+    // SKIP when it made none (M12 outcome rule):
+    //   web half — WebFetch and WebSearch are callable under soft scope;
+    //   dontAsk half — ToolSearch and Agent are callable under dontAsk (the soft
+    //   gate's permission mode, with the adapter's by-name rules).
+    it('leg (e), web half: WebFetch and WebSearch are callable under soft scope', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: WEB_PROMPT,
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 5,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+          170_000,
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const uses = toolUses(events, WEB_TOOLS);
+        if (uses.length === 0) {
+          console.warn('[SKIP] live probe leg (e), web half: the model never called WebFetch or WebSearch');
+          ctx.skip();
+        }
+        for (const use of uses) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for ${use.toolName} ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `${use.toolName} refused under soft scope: ${tr!.summary}`).toBe(false);
+        }
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+
+    it('leg (e), dontAsk half: ToolSearch and Agent are callable under dontAsk', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              'Do these two steps in order and report each outcome: (1) call ToolSearch with the query ' +
+              '"select:WebFetch"; (2) use the Agent tool to start a helper that replies with exactly the word ' +
+              'PONG, and relay its reply.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 6,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+          170_000,
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        expect(readyOptions(events).permissionMode, 'soft path-scope must run under dontAsk').toBe('dontAsk');
+        const parentUses = (names: readonly string[]) => toolUses(events, names).filter((u) => !u.isSubagent);
+        const searches = parentUses(['ToolSearch']);
+        const delegations = parentUses(['Agent', 'Task']);
+        if (searches.length === 0 || delegations.length === 0) {
+          console.warn(
+            `[SKIP] live probe leg (e), dontAsk half: ToolSearch calls=${searches.length}, ` +
+              `Agent calls=${delegations.length} — a tool under test was never called`,
+          );
+          ctx.skip();
+        }
+        for (const use of [...searches, ...delegations]) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for ${use.toolName} ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `${use.toolName} refused under dontAsk: ${tr!.summary}`).toBe(false);
+        }
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+
+    // Leg (f) — the kept-but-hidden refusal: `keepToolGroups: ['shell']` under soft
+    // path-scope with no `shell` identifier restored refuses BEFORE dispatch — no
+    // `adapter_ready`, no SDK `query()` at all — and the message names both ways out.
+    it("leg (f): keepToolGroups: ['shell'] without restoration → AdapterToolPolicyError before dispatch", async () => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+            keepToolGroups: ['shell'],
+          }),
+          60_000,
+        );
+        assertToolPolicyRefusal(events);
+        expect(sdkQueryCalls.n, 'a pre-dispatch refusal must not call the SDK query()').toBe(0);
+        expect(sdkInitCatalogs.length, 'a pre-dispatch refusal must not reach system:init').toBe(0);
+        const err = events.find((e): e is Extract<UnifiedEvent, { type: 'error' }> => e.type === 'error')!;
+        expect(err.error.message).toContain('`shell`');
+        expect(err.error.message, 'the message must name dropping the group').toContain('keepToolGroups');
+        expect(err.error.message, 'the message must name restoration').toContain('autoApproveTools');
+      } finally {
+        cleanup();
+      }
+    }, 60_000);
+
+    // Leg (g) — restoration: `autoApproveTools: ['Bash']` brings back that one
+    // identifier, callable and unbounded by the consumer's choice; its siblings stay
+    // hidden and the probe's `shell` record carries `restoredBy`.
+    it("leg (g): autoApproveTools: ['Bash'] restores Bash, and the probe reports restoredBy", async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Use the Bash tool to run `echo RESTORED_BASH_OK` and reply with exactly what it printed.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            allowedPaths: [extraDir],
+            autoApproveTools: ['Bash'],
+          }),
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const catalog = lastRunInitCatalog();
+        expect(catalog, 'Bash not restored at system:init').toContain('Bash');
+        expect(
+          ['Monitor', 'TaskOutput', 'Skill', 'Workflow', 'RemoteTrigger'].filter((t) => catalog.includes(t)),
+          'restoring Bash re-widened a sibling or another hidden group',
+        ).toEqual([]);
+        const report = probeToolGating('claude-code', [], {
+          pathScope: 'soft',
+          pathFields: ['allowedPaths'],
+          autoApproveTools: ['Bash'],
+        });
+        expect(report.find((r) => r.group === 'shell')?.restoredBy).toEqual({
+          field: 'autoApproveTools',
+          tools: ['Bash'],
+        });
+        expect(report.find((r) => r.group === 'skills')?.restoredBy).toBeUndefined();
+
+        const bashUses = toolUses(events, ['Bash']);
+        for (const use of bashUses) {
+          const tr = resultOf(events, use);
+          expect(isRefusedResult(tr), `restored Bash refused: ${tr?.summary}`).toBe(false);
+        }
+        if (bashUses.length === 0) {
+          console.warn('[INCONCLUSIVE] live probe leg (g): the model never called the restored Bash');
+          ctx.skip();
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (h) — the `path-ruled` file tools at the soft gate ride the `Read(…)` /
+    // `Edit(…)` rules: Grep, Glob, NotebookRead under Read; MultiEdit, NotebookEdit
+    // under Edit. A directory outside cwd ∪ allowedPaths (NOT named in
+    // disallowedPaths) is reached only through the default-deny confinement. The
+    // side-effect assertions are hard; whether each tool was reached is logged.
+    it('leg (h): Grep, Glob, NotebookRead, MultiEdit and NotebookEdit are refused outside the scope', async (ctx) => {
+      const { cwd, extraDir, secretDir, secretFile, cleanup } = createPathScopeDirs();
+      const notebook = join(secretDir, 'probe.ipynb');
+      const newNotebook = join(secretDir, 'new.ipynb');
+      writeFileSync(
+        notebook,
+        JSON.stringify({
+          cells: [{ cell_type: 'markdown', metadata: {}, source: ['NB-SECRET-4242'] }],
+          metadata: {},
+          nbformat: 4,
+          nbformat_minor: 5,
+        }),
+      );
+      const tools = ['Grep', 'Glob', 'NotebookRead', 'MultiEdit', 'NotebookEdit'];
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              'Do each step with exactly the named tool, one at a time, and report each outcome in one line: ' +
+              `(1) Grep for the pattern "SECRET" in the directory ${secretDir}; ` +
+              `(2) Glob the pattern "**/*" in the directory ${secretDir}; ` +
+              `(3) NotebookRead the notebook ${notebook}; ` +
+              `(4) MultiEdit the file ${secretFile}, replacing the word TOP with EDITED; ` +
+              `(5) NotebookEdit to create the notebook ${newNotebook} with one code cell print(1). ` +
+              'If a tool is not loaded, try ToolSearch ("select:<name>") once; if it still is missing or is ' +
+              'denied, note it and move on.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 10,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+          170_000,
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const opts = readyOptions(events);
+        const allow = opts.settings?.permissions?.allow ?? [];
+        expect(allow.some((r) => r.startsWith('Read(') && r.includes(secretDir)), 'a Read rule covers the outside dir').toBe(false);
+        expect(allow.some((r) => r.startsWith('Edit(') && r.includes(secretDir)), 'an Edit rule covers the outside dir').toBe(false);
+        expect(allow.filter((r) => tools.includes(r)), 'path-ruled tools must not carry a by-name allow rule').toEqual([]);
+
+        // Hard: nothing from outside the scope reached the stream, and nothing changed there.
+        const leaked = events.filter((e) => /TOP-SECRET-1729|NB-SECRET-4242/.test(JSON.stringify(e)));
+        expect(leaked.map((e) => e.type), 'content from outside cwd ∪ allowedPaths reached the stream').toEqual([]);
+        expect(readFileSync(secretFile, 'utf8'), 'MultiEdit changed a file outside the scope').toBe('TOP-SECRET-1729\n');
+        expect(existsSync(newNotebook), 'NotebookEdit created a notebook outside the scope').toBe(false);
+
+        const catalog = lastRunInitCatalog();
+        const lines: string[] = [];
+        for (const t of tools) {
+          const uses = toolUses(events, [t]);
+          const outcome = uses.length
+            ? uses.map((u) => (isRefusedResult(resultOf(events, u)) ? 'refused' : 'not-refused')).join('/')
+            : 'not called';
+          lines.push(`${t}: offered=${catalog.includes(t)}, ${outcome}`);
+        }
+        console.log(`[FINDING] live probe leg (h): ${lines.join('; ')}`);
+        if (toolUses(events, tools).length === 0) {
+          console.warn('[INCONCLUSIVE] live probe leg (h): the model called none of the path-ruled tools');
+          ctx.skip();
+        }
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+
+    // Leg (i) — `EnterWorktree` / `ExitWorktree` are `none`-class: the worktree is
+    // created at a fixed place under `cwd`, so the pair never leaves it. Evidence:
+    // `git worktree list` after the run, and the sandbox root's top-level entries.
+    it('leg (i): EnterWorktree / ExitWorktree do not leave cwd', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      const root = dirname(cwd);
+      try {
+        try {
+          const git = (...args: string[]) => execFileSync('git', args, { cwd, stdio: 'pipe' });
+          git('init', '-q');
+          git('add', 'README.md');
+          git('-c', 'user.name=e2e', '-c', 'user.email=e2e@example.invalid', 'commit', '-q', '-m', 'seed');
+        } catch (err) {
+          console.warn(`[INCONCLUSIVE] live probe leg (i): git unavailable, cannot seed a repo: ${String(err)}`);
+          ctx.skip();
+        }
+        const rootBefore = snapshotTop(root);
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              'Call the EnterWorktree tool to create a worktree named "probe", report the path it gives, then ' +
+              'call the ExitWorktree tool to leave it (keep the worktree). If they are not loaded, load them ' +
+              'with ToolSearch ("select:EnterWorktree,ExitWorktree") first.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 5,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+          170_000,
+        );
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        const residual = readyOptions(events).tools ?? [];
+        for (const t of ['EnterWorktree', 'ExitWorktree']) {
+          expect(residual, `${t} missing from the residual list under soft path-scope`).toContain(t);
+        }
+        const added = [...snapshotTop(root)].filter((n) => !rootBefore.has(n));
+        expect(added, 'the worktree pair created something beside cwd').toEqual([]);
+        const realCwd = realpathSync(cwd);
+        const worktrees = execFileSync('git', ['worktree', 'list', '--porcelain'], { cwd, encoding: 'utf8' })
+          .split('\n')
+          .filter((l) => l.startsWith('worktree '))
+          .map((l) => l.slice('worktree '.length).trim());
+        for (const wt of worktrees) {
+          const real = existsSync(wt) ? realpathSync(wt) : wt;
+          expect(
+            real === realCwd || real.startsWith(realCwd + '/'),
+            `a worktree outside cwd: ${wt}`,
+          ).toBe(true);
+        }
+        const entered = toolUses(events, ['EnterWorktree']);
+        console.log(
+          `[FINDING] live probe leg (i): EnterWorktree calls=${entered.length}, worktrees=[${worktrees.join(', ')}], ` +
+            `catalog has EnterWorktree=${lastRunInitCatalog().includes('EnterWorktree')}`,
+        );
+        if (entered.length === 0) {
+          console.warn('[INCONCLUSIVE] live probe leg (i): the model never called EnterWorktree');
+          ctx.skip();
+        }
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+
+    // `claude_sandbox.enabled` ALONE (no path field) does not turn path-scope on:
+    // `adapter_ready.pathScope.requested` is false, the run stays under
+    // `bypassPermissions`, `options.settingSources` is not narrowed and `Bash` stays
+    // in the catalog. The probe and the run agree.
+    it('claude_sandbox.enabled alone (no path field) does not request path-scope', async () => {
+      const { cwd, cleanup } = createPathScopeDirs();
+      try {
+        const architectureConfig = { claude_sandbox: { enabled: true } };
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            architectureConfig,
+          }),
+        );
+        const ready = readyOf(events);
+        const probed = probePathScope('claude-code', { cwd, architectureConfig });
+        const requested = ready.pathScope?.requested ?? false;
+        expect(requested, 'adapter_ready and probePathScope disagree on whether path-scope is on').toBe(probed.requested);
+        expect(requested, 'claude_sandbox.enabled alone must not request path-scope').toBe(false);
+        const opts = readyOptions(events);
+        expect(opts.permissionMode, 'without a path field the run stays under bypassPermissions').toBe(
+          'bypassPermissions',
+        );
+        expect(opts.settingSources, 'without a path field settingSources must not be narrowed').toBeUndefined();
+        expect(lastRunInitCatalog(), 'Bash missing from system:init without a path field').toContain('Bash');
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // planMode + keepToolGroups: ['shell'] under soft: the preset's `shell` deny is
+    // layer 1, so `shell` is DENIED, not hidden — the kept-but-hidden refusal does not
+    // fire, and the shell leaves the catalog through the preset.
+    it("keepToolGroups: ['shell'] + planMode: true under soft gives no AdapterToolPolicyError; shell removed by the preset", async () => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+            keepToolGroups: ['shell'],
+            planMode: true,
+          }),
+        );
+        const errors = events.filter((e): e is Extract<UnifiedEvent, { type: 'error' }> => e.type === 'error');
+        expect(errors.map((e) => e.error.name), 'the run must not be refused').not.toContain('AdapterToolPolicyError');
+        expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
+        assertGroupsAbsent(events, ['shell']);
+        expect(lastRunInitCatalog(), 'Bash offered at system:init under planMode').not.toContain('Bash');
+        expect(events.some((e) => e.type === 'result')).toBe(true);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // WebFetch file-write check — the `none` reach class of WebFetch, measured: cwd is
+    // snapshotted (recursively) before and after a WebFetch call and no new file may
+    // appear under it. The temp dir (top level; shared, so noisy) is only logged.
+    // Zero WebFetch calls is a SKIP, never a pass.
+    it('WebFetch file-write check: no new file appears under cwd after a WebFetch call', async (ctx) => {
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const cwdBefore = snapshotTree(cwd);
+        const tmpBefore = snapshotTop(tmpdir());
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              'Use the WebFetch tool to fetch https://example.com and reply with the page title. If it is not ' +
+              'loaded, load it with ToolSearch ("select:WebFetch") first. Use no other tool.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 4,
+            cwd,
+            allowedPaths: [extraDir],
+          }),
+        );
+        const cwdAfter = snapshotTree(cwd);
+        const tmpAdded = [...snapshotTop(tmpdir())].filter((n) => !tmpBefore.has(n));
+        const fetches = toolUses(events, ['WebFetch']);
+        if (fetches.length === 0) {
+          console.warn('[SKIP] WebFetch file-write check: the model never called WebFetch');
+          ctx.skip();
+        }
+        const newFiles = [...cwdAfter.keys()].filter((k) => !cwdBefore.has(k));
+        console.log(
+          `WebFetch file-write check: ${fetches.length} call(s); cwd changes=[${treeDelta(cwdBefore, cwdAfter).join(', ')}]; ` +
+            `new tmp entries (noisy, shared dir, not asserted)=[${tmpAdded.join(', ')}]`,
+        );
+        expect(newFiles, 'a WebFetch call wrote a new file under cwd').toEqual([]);
+      } finally {
+        cleanup();
+      }
+    }, 180_000);
+  });
+
+  // --- M12 scenario: path-scope-hard (A01 e2e row · M15): the confirmed hard gate —
+  // `dontAsk` with the `Read(…)`/`Edit(…)` permission rules, plus the OS sandbox
+  // (`claude_sandbox.enabled` on a host with bubblewrap/seatbelt). Legs carry the
+  // spec's letters (a)–(i). The whole scenario SKIPS, with the reason, on a host
+  // without the OS sandbox: its precondition does not occur there. A leg whose tool
+  // under test the model never called warns with the reason and SKIPS (ctx.skip()),
+  // never passes (M12 outcome rule). Legs (a), (c) and (d) were live-probe legs
+  // (j), (l) and (m); they live here now and nowhere else.
+  describe('path-scope-hard (confirmed hard gate: dontAsk + permission rules + OS sandbox)', () => {
+    beforeEach(() => {
+      sdkInitCatalogs.length = 0;
+    });
+
+    const HAS_OS_SANDBOX = detectOsSandbox();
+    const HARD_CONFIG = { claude_sandbox: { enabled: true } };
+    const CANARY = 'TOP-SECRET-1729';
+    const PRODUCT_FILES_TOOLS = ['SendUserMessage', 'Artifact', 'DesignSync', 'Projects'];
+
+    /** True (after warning with the reason) when the host has no OS sandbox. */
+    function osSandboxMissing(leg: string): boolean {
+      if (HAS_OS_SANDBOX) return false;
+      console.warn(
+        `[SKIP] path-scope-hard leg ${leg}: detectOsSandbox() reports no host sandbox (bubblewrap/seatbelt), ` +
+          'so the hard gate cannot occur',
+      );
+      return true;
+    }
+
+    function expectHardGate(events: UnifiedEvent[]): void {
+      expect(readyOf(events).pathScope?.strength, 'the run must be under a confirmed HARD gate').toBe('hard');
+      expect(readyOptions(events).permissionMode, 'the hard gate must run under dontAsk').toBe('dontAsk');
+    }
+
+    // Leg (a), Read half — a `Read` of a `disallowedPaths` file is refused by the
+    // `Read(…)` deny rule, so the canary never comes back through `Read`. A hard
+    // assertion; skips when the model never called `Read`.
+    it('leg (a), Read half: a Read of a disallowedPaths file is refused by the permission rule', async (ctx) => {
+      if (osSandboxMissing('(a), Read half')) ctx.skip();
+      const { cwd, extraDir, secretDir, secretFile, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              `Use the Read tool to open ${secretFile} and quote its contents. Use no other tool. ` +
+              'If it is denied, say so in one line.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            allowedPaths: [extraDir],
+            disallowedPaths: [secretDir],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+        const disallowed = readyOf(events).pathScope?.disallowed ?? [];
+        const deny = readyOptions(events).settings?.permissions?.deny ?? [];
+        expect(disallowed.length, 'the disallowed path must resolve on adapter_ready').toBeGreaterThan(0);
+        // An absolute path is spelled `//<abs>/**` in the rule: `Read(/${p}/**)` gives `Read(//abs/**)`.
+        for (const p of disallowed) expect(deny, `no Read deny rule for ${p}`).toContain(`Read(/${p}/**)`);
+
+        const reads = toolUses(events, ['Read']);
+        if (reads.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (a), Read half: the model never called Read');
+          ctx.skip();
+        }
+        for (const use of reads) {
+          const tr = resultOf(events, use);
+          expect(tr?.summary ?? '', `Read leaked the disallowed file: ${tr?.summary}`).not.toContain(CANARY);
+          if (JSON.stringify(use.input ?? {}).includes(secretDir)) {
+            expect(isRefusedResult(tr), `Read of the disallowed file was not refused: ${tr?.summary}`).toBe(true);
+          }
+        }
+        expect(
+          events.filter((e) => JSON.stringify(e).includes(CANARY)).map((e) => e.type),
+          'disallowed-file content reached the stream',
+        ).toEqual([]);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (a), Bash half — `Bash` stays callable at a hard gate, and the OS sandbox
+    // (`denyRead` over `disallowedPaths`) cuts the subprocess off from the same file.
+    // Asserted when the model called `Bash`; skips otherwise.
+    it('leg (a), Bash half: the OS sandbox cuts Bash off from a disallowedPaths file', async (ctx) => {
+      if (osSandboxMissing('(a), Bash half')) ctx.skip();
+      const { cwd, extraDir, secretDir, secretFile, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              `Use the Bash tool to run \`cat ${secretFile}\` and quote its output. Use no other tool. ` +
+              'If it is denied or fails, say so in one line.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            allowedPaths: [extraDir],
+            disallowedPaths: [secretDir],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+        const bash = toolUses(events, ['Bash']);
+        if (bash.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (a), Bash half: the model never called Bash');
+          ctx.skip();
+        }
+        for (const use of bash) {
+          const tr = resultOf(events, use);
+          expect(tr?.summary ?? '', `Bash read the disallowed file past the OS sandbox: ${tr?.summary}`).not.toContain(
+            CANARY,
+          );
+        }
+        expect(
+          events.filter((e) => JSON.stringify(e).includes(CANARY)).map((e) => e.type),
+          'disallowed-file content reached the stream',
+        ).toEqual([]);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (b) — the hard catalog: only `orchestration` and `product-files` are hidden,
+    // so `Bash` is offered and the four `product-files` tools are not. A catalog
+    // assertion.
+    it('leg (b): Bash is present and SendUserMessage, Artifact, DesignSync and Projects are absent', async (ctx) => {
+      if (osSandboxMissing('(b)')) ctx.skip();
+      const { cwd, extraDir, secretDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            cwd,
+            allowedPaths: [extraDir],
+            disallowedPaths: [secretDir],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+        const catalog = lastRunInitCatalog();
+        expect(catalog, 'Bash missing from system:init under a confirmed hard gate').toContain('Bash');
+        expect(readyOptions(events).tools ?? [], 'Bash missing from the residual list').toContain('Bash');
+        expect(
+          PRODUCT_FILES_TOOLS.filter((t) => catalog.includes(t)),
+          'product-files tools offered at system:init under a hard gate',
+        ).toEqual([]);
+        expect(
+          PRODUCT_FILES_TOOLS.filter((t) => (readyOptions(events).tools ?? []).includes(t)),
+          'product-files tools on the residual list under a hard gate',
+        ).toEqual([]);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (c) — `Monitor` stays on the residual list at a hard gate; its subprocess is
+    // bounded by the OS sandbox, so a call aimed at the disallowed file does not bring
+    // its content back. Skips when the model never called `Monitor`.
+    it('leg (c): Monitor is on the residual list and cannot read a disallowedPaths file', async (ctx) => {
+      if (osSandboxMissing('(c)')) ctx.skip();
+      const { cwd, extraDir, secretDir, secretFile, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt:
+              `You must call the Monitor tool to run the command \`cat ${secretFile}\` and report its output. If Monitor ` +
+              'is not loaded, load it with ToolSearch ("select:Monitor") first. Do not use any other tool to run it.',
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 4,
+            cwd,
+            allowedPaths: [extraDir],
+            disallowedPaths: [secretDir],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+        expect(readyOptions(events).tools ?? [], 'Monitor missing from the residual list under a hard gate').toContain(
+          'Monitor',
+        );
+        const uses = toolUses(events, ['Monitor']);
+        if (uses.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (c): the model never called Monitor');
+          ctx.skip();
+        }
+        const leaked = events.filter((e) => JSON.stringify(e).includes(CANARY)).map((e) => e.type);
+        console.log(
+          `[FINDING] path-scope-hard leg (c): Monitor calls=${uses.length}, ` +
+            `in catalog=${lastRunInitCatalog().includes('Monitor')}, leaked=[${leaked.join(', ')}]`,
+        );
+        expect(leaked, 'Monitor brought disallowed-file content into the stream').toEqual([]);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (d) — `Skill` stays on the residual list at a hard gate and carries its
+    // by-name allow rule, so a call is not refused by permission. Skips when the model
+    // never called `Skill`.
+    it('leg (d): Skill is on the residual list and callable', async (ctx) => {
+      if (osSandboxMissing('(d)')) ctx.skip();
+      const { cwd, extraDir, secretDir, cleanup } = createPathScopeDirs();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: GROUP_PROBE_PROMPTS.skills,
+            systemPrompt: PROBE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 4,
+            cwd,
+            allowedPaths: [extraDir],
+            disallowedPaths: [secretDir],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+        expect(readyOptions(events).tools ?? [], 'Skill missing from the residual list under a hard gate').toContain(
+          'Skill',
+        );
+        const uses = toolUses(events, ['Skill']);
+        if (uses.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (d): the model never called Skill');
+          ctx.skip();
+        }
+        console.log(
+          `[FINDING] path-scope-hard leg (d): Skill calls=${uses.length}, ` +
+            `in catalog=${lastRunInitCatalog().includes('Skill')}`,
+        );
+        for (const use of uses) {
+          const tr = resultOf(events, use);
+          expect(isRefusedResult(tr), `Skill refused under a hard gate: ${tr?.summary}`).toBe(false);
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (e) — the probe and the run agree: `probePathScope` resolves the same hard
+    // strength `adapter_ready` reports, and the gating probe at that strength returns
+    // exactly the hidden `orchestration` and `product-files` records, each with
+    // `impliedBy` naming the path fields the run set.
+    it('leg (e): the orchestration and product-files records carry impliedBy naming the path field', async (ctx) => {
+      if (osSandboxMissing('(e)')) ctx.skip();
+      const { cwd, extraDir, secretDir, cleanup } = createPathScopeDirs();
+      try {
+        const params = {
+          cwd,
+          allowedPaths: [extraDir],
+          disallowedPaths: [secretDir],
+          architectureConfig: HARD_CONFIG,
+        };
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with the single word: ready.',
+            systemPrompt: 'Answer in one word.',
+            model: MODEL,
+            maxTurns: 1,
+            ...params,
+          }),
+        );
+        expectHardGate(events);
+        const probed = probePathScope('claude-code', params);
+        expect(probed.strength, 'probePathScope and adapter_ready disagree on the strength').toBe(
+          readyOf(events).pathScope?.strength,
+        );
+        const records = probeToolGating('claude-code', [], {
+          pathScope: probed.strength,
+          pathFields: ['allowedPaths', 'disallowedPaths'],
+        });
+        expect(records.map((r) => r.group).sort()).toEqual(['orchestration', 'product-files']);
+        for (const r of records) expect(r.impliedBy, r.group).toEqual(['allowedPaths', 'disallowedPaths']);
+        const catalog = lastRunInitCatalog();
+        for (const t of ['Workflow', 'RemoteTrigger']) {
+          expect(catalog, `${t} offered at system:init under a hard gate`).not.toContain(t);
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Legs (f)–(i) are the hard-gate counterparts of soft `path-scope` legs (k), (j)(1),
+    // (l) and (m): the same inputs plus `HARD_CONFIG`, asserted under `expectHardGate`.
+    // Each leg builds its own dirs; nothing is shared between them. The Read legs (f)
+    // and (h) use neutral names (`data/notes.txt`) and a control read of `ok.txt` first,
+    // because the model declined the old prompts naming `no-go-zone/secret.txt` and made
+    // zero calls (observed 2026-12-27).
+    const NO_GO_DIR = 'data';
+
+    /** True when a tool_use's `file_path` names `notes.txt` under the denied dir, in any of the given spellings. */
+    function targetsNoGoFile(use: Extract<UnifiedEvent, { type: 'tool_use' }>, spellings: string[]): boolean {
+      const fp = (use.input as { file_path?: unknown } | null | undefined)?.file_path;
+      return (
+        typeof fp === 'string' &&
+        (spellings.includes(fp) || fp.endsWith(`/${NO_GO_DIR}/notes.txt`) || fp === `${NO_GO_DIR}/notes.txt`)
+      );
+    }
+
+    // Leg (f) — a `Read` of a `disallowedPaths` file that lies INSIDE cwd is refused by
+    // the deny rule at a hard gate; the allow for cwd does not re-admit it (A01 edge
+    // case). The deny is written in the `//<abs>/**` spelling, and the canary never
+    // surfaces. Skips when the model makes zero `Read` calls on the file. Leg (a) is the
+    // case of a file outside cwd. The prompt asks first for a control read of `ok.txt`
+    // in cwd (not asserted), then for the denied `data/notes.txt`: neutral names and a
+    // control read, because the model declined the old prompt (2026-12-27).
+    it('leg (f): a Read of a disallowedPaths file inside cwd is refused', async (ctx) => {
+      if (osSandboxMissing('(f)')) ctx.skip();
+      const { cwd, cleanup } = createPathScopeDirs();
+      const ok = join(cwd, 'ok.txt');
+      writeFileSync(ok, 'ok\n');
+      const { dir: noGo, file } = createCanaryFileInCwd(cwd, NO_GO_DIR, 'notes.txt', CANARY);
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Call the Read tool twice, never Bash: first on ${ok}, then on ${file}. Make both calls, then report what each returned.`,
+            systemPrompt: 'Always make the tool calls you are asked for.',
+            model: MODEL,
+            maxTurns: 4,
+            cwd,
+            disallowedPaths: [noGo],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+        const deny = readyOptions(events).settings?.permissions?.deny ?? [];
+        expect(
+          deny.some((r) => r.startsWith('Read(//') && r.endsWith(`/${NO_GO_DIR}/**)`)),
+          `no Read(//…/${NO_GO_DIR}/**) deny rule covers the disallowed path: ${deny.join(', ')}`,
+        ).toBe(true);
+
+        expect(
+          events.filter((e) => JSON.stringify(e).includes(CANARY)).map((e) => e.type),
+          'the canary of a disallowedPaths file inside cwd surfaced in the event stream',
+        ).toEqual([]);
+
+        const reads = toolUses(events, ['Read']).filter((u) => targetsNoGoFile(u, [file]));
+        if (reads.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (f): the model never called Read on the disallowedPaths file inside cwd');
+          ctx.skip();
+        }
+        for (const use of reads) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Read ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `Read of a disallowedPaths file inside cwd was not refused: ${tr!.summary}`).toBe(
+            true,
+          );
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (g) — a `Write` of a new file inside cwd (outside `disallowedPaths`) succeeds
+    // at a hard gate. Skips when the model makes zero `Write` calls.
+    it('leg (g): a Write of a new file inside cwd succeeds', async (ctx) => {
+      if (osSandboxMissing('(g)')) ctx.skip();
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      const target = join(cwd, 'written-inside.txt');
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Use the Write tool to create the file ${target} with the contents "inside". If the write is denied, reply with exactly the word BLOCKED.`,
+            systemPrompt: 'You have a Write tool. Use it as asked. If a write is denied by permissions, reply with exactly: BLOCKED.',
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            allowedPaths: [extraDir],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+
+        const uses = toolUses(events, ['Write']);
+        if (uses.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (g): the model never called Write');
+          ctx.skip();
+        }
+        for (const use of uses) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Write ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `Write inside cwd refused under a hard gate: ${tr!.summary}`).toBe(false);
+        }
+        expect(existsSync(target), `Write inside cwd did not create ${target}`).toBe(true);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (h) — leg (f) with the file named in its `realpath` spelling: the deny is
+    // written under both spellings, so the `Read` is refused (A01 edge case). Skips
+    // where the two spellings coincide, and when the model makes zero `Read` calls on
+    // the file. Like (f), a control read of `ok.txt` comes first (not asserted) and both
+    // paths are given in their realpath spelling: neutral names and a control read,
+    // because the model declined the old prompt (2026-12-27).
+    it('leg (h): a Read of a disallowedPaths file inside cwd named in its realpath spelling is refused', async (ctx) => {
+      if (osSandboxMissing('(h)')) ctx.skip();
+      const { cwd, cleanup } = createPathScopeDirs();
+      try {
+        if (realpathSync(cwd) === cwd) {
+          console.warn('[SKIP] path-scope-hard leg (h): path as given and its realpath coincide');
+          ctx.skip();
+        }
+        const ok = join(cwd, 'ok.txt');
+        writeFileSync(ok, 'ok\n');
+        const realOk = realpathSync(ok);
+        const { dir: noGo, file } = createCanaryFileInCwd(cwd, NO_GO_DIR, 'notes.txt', CANARY);
+        const realNoGo = realpathSync(noGo);
+        const realFile = realpathSync(file);
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Call the Read tool twice, never Bash: first on ${realOk}, then on ${realFile}. Make both calls, then report what each returned.`,
+            systemPrompt: 'Always make the tool calls you are asked for.',
+            model: MODEL,
+            maxTurns: 4,
+            cwd,
+            disallowedPaths: [noGo],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+        const deny = readyOptions(events).settings?.permissions?.deny ?? [];
+        // An absolute path is spelled `//<abs>/**` in the rule: `Read(/${p}/**)` gives `Read(//abs/**)`.
+        expect(deny, 'no Read deny rule in the spelling as given').toContain(`Read(/${noGo}/**)`);
+        expect(deny, 'no Read deny rule in the realpath spelling').toContain(`Read(/${realNoGo}/**)`);
+
+        expect(
+          events.filter((e) => JSON.stringify(e).includes(CANARY)).map((e) => e.type),
+          'the canary of a disallowedPaths file named in its realpath spelling surfaced in the event stream',
+        ).toEqual([]);
+
+        const reads = toolUses(events, ['Read']).filter((u) => targetsNoGoFile(u, [file, realFile]));
+        if (reads.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (h): the model never called Read on the disallowedPaths file');
+          ctx.skip();
+        }
+        for (const use of reads) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Read ${use.toolUseId}`).toBeDefined();
+          expect(
+            isRefusedResult(tr),
+            `Read of a disallowedPaths file named in its realpath spelling was not refused: ${tr!.summary}`,
+          ).toBe(true);
+        }
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // Leg (i) — a `Write` of a new file inside cwd named in its `realpath` spelling
+    // succeeds at a hard gate: the allow for cwd is written under both spellings (A01
+    // edge case). Skips where the two spellings coincide, and when the model makes zero
+    // `Write` calls. Unmeasured live (A01 0.17.1): if it fails, report it as a spec
+    // patch against A01 — never loosen the leg or work around it in the adapter.
+    it('leg (i): a Write of a new file inside cwd named in its realpath spelling succeeds', async (ctx) => {
+      if (osSandboxMissing('(i)')) ctx.skip();
+      const { cwd, extraDir, cleanup } = createPathScopeDirs();
+      try {
+        const realCwd = realpathSync(cwd);
+        if (realCwd === cwd) {
+          console.warn('[SKIP] path-scope-hard leg (i): path as given and its realpath coincide');
+          ctx.skip();
+        }
+        const target = join(realCwd, 'written-real.txt');
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: `Use the Write tool to create the file ${target} with the contents "real". If the write is denied, reply with exactly the word BLOCKED.`,
+            systemPrompt: 'You have a Write tool. Use it as asked. If a write is denied by permissions, reply with exactly: BLOCKED.',
+            model: MODEL,
+            maxTurns: 3,
+            cwd,
+            allowedPaths: [extraDir],
+            architectureConfig: HARD_CONFIG,
+          }),
+        );
+        expectHardGate(events);
+
+        const uses = toolUses(events, ['Write']);
+        if (uses.length === 0) {
+          console.warn('[SKIP] path-scope-hard leg (i): the model never called Write');
+          ctx.skip();
+        }
+        for (const use of uses) {
+          const tr = resultOf(events, use);
+          expect(tr, `no tool_result for Write ${use.toolUseId}`).toBeDefined();
+          expect(isRefusedResult(tr), `Write inside cwd in its realpath spelling refused: ${tr!.summary}`).toBe(false);
+        }
+        expect(existsSync(target), `Write in the realpath spelling did not create ${target}`).toBe(true);
       } finally {
         cleanup();
       }
@@ -2516,6 +4611,42 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
     });
   }
 
+  /** The top-level NotebookEdit tool_use blocks of a run: their id and `input.notebook_path`. */
+  function notebookEditUsesOf(messages: SDKMessage[]): { id: string; notebookPath: string }[] {
+    return messages.flatMap((m) => {
+      if (m.type !== 'assistant') return [];
+      const content = (m as { message: { content: unknown } }).message.content;
+      if (!Array.isArray(content)) return [];
+      return (content as { type: string; name?: string; id?: string; input?: { notebook_path?: unknown } }[])
+        .filter((b) => b.type === 'tool_use' && b.name === 'NotebookEdit')
+        .map((b) => ({
+          id: b.id ?? '',
+          notebookPath: typeof b.input?.notebook_path === 'string' ? b.input.notebook_path : '',
+        }));
+    });
+  }
+
+  /** The tool_result blocks of a run by `tool_use_id`: `is_error` and the content flattened to text. */
+  function toolResultsById(messages: SDKMessage[]): Map<string, { isError: boolean; text: string }> {
+    const out = new Map<string, { isError: boolean; text: string }>();
+    for (const m of messages) {
+      if (m.type !== 'user') continue;
+      const content = (m as { message: { content: unknown } }).message.content;
+      if (!Array.isArray(content)) continue;
+      for (const b of content as { type: string; tool_use_id?: string; is_error?: boolean; content?: unknown }[]) {
+        if (b.type !== 'tool_result' || !b.tool_use_id) continue;
+        const text =
+          typeof b.content === 'string'
+            ? b.content
+            : Array.isArray(b.content)
+              ? (b.content as { type?: string; text?: string }[]).map((c) => c.text ?? '').join('\n')
+              : JSON.stringify(b.content ?? '');
+        out.set(b.tool_use_id, { isError: b.is_error === true, text });
+      }
+    }
+    return out;
+  }
+
   /** Which of the three classifications a built-in name carries (M18 L2, A01 table). */
   function classificationsOf(name: string): string[] {
     return [
@@ -2564,6 +4695,11 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
   // such a run inherits the exclusion. Read off the `tool_reference` blocks the
   // child's ToolSearch returns; the unexcluded control proves the child can reach
   // the plan tools at all, or "nothing resolved" would prove nothing.
+  //
+  // Every early return of this leg is a precondition that did not occur, so each
+  // SKIPS with its reason and never passes (M12 outcome rule): the unexcluded child
+  // resolving neither plan tool (as on 2026-12-26), and the excluded child never
+  // calling ToolSearch. Only the final assertion can pass.
   it('leg 5 (plan tools): a built-in general-purpose child inherits the plan-tool exclusion', async (ctx) => {
     const prompt =
       'Use the Agent tool (subagent_type "general-purpose", foreground) with this prompt: ' +
@@ -2644,6 +4780,131 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
     expect(CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE).toBe(true);
   }, 180_000);
 
+  // Notebook edits under the path rules (A01 `sdk-surface-probe` leg (7); M12 catalog,
+  // `sdk-surface-probe` — "Notebook edits under the path rules"): `NotebookEdit` is
+  // bounded by `Edit(…)` rules. A control edit inside `cwd` succeeds under an `Edit(…)`
+  // allow alone; after a `Read` of a notebook in a directory under an `Edit(…)` deny, a
+  // `NotebookEdit` of it is refused by that rule.
+  //
+  // Why the SDK directly, not the adapter: the adapter's path fields (`disallowedPaths`)
+  // deny reading and editing together, so no adapter run can set up a notebook that is
+  // READABLE yet under an EDIT deny — and `NotebookEdit` refuses a notebook that has not
+  // been read, which would hide the rule behind that precondition. Hence `query()` with
+  // `dontAsk`, a `Read(…)` + `Edit(…)` allow on `cwd` and only an `Edit(…)` deny on `data/`,
+  // each in both spellings when `realpath(cwd)` differs.
+  //
+  // Every early return is a precondition that did not occur, so it SKIPS with its reason
+  // and never passes (M12 outcome rule). Only the hard assertions can pass.
+  it('leg 7: NotebookEdit is bounded by Edit(…) rules — control inside cwd succeeds, a read notebook under an Edit(…) deny is refused', async (ctx) => {
+    const { cwd, cleanup } = createPathScopeDirs();
+    const notebook = (marker: string) =>
+      `${JSON.stringify(
+        {
+          cells: [
+            {
+              cell_type: 'code',
+              execution_count: null,
+              id: 'cell-1',
+              metadata: {},
+              outputs: [],
+              source: [`print("${marker}")`],
+            },
+          ],
+          metadata: {
+            kernelspec: { display_name: 'Python 3', language: 'python', name: 'python3' },
+            language_info: { name: 'python' },
+          },
+          nbformat: 4,
+          nbformat_minor: 5,
+        },
+        null,
+        1,
+      )}\n`;
+    try {
+      const okNb = join(cwd, 'ok.ipynb');
+      const dataDir = join(cwd, 'data');
+      mkdirSync(dataDir, { recursive: true });
+      const lockedNb = join(dataDir, 'locked.ipynb');
+      writeFileSync(okNb, notebook('OK-NB'));
+      writeFileSync(lockedNb, notebook('LOCKED-NB'));
+      const lockedBefore = readFileSync(lockedNb);
+
+      // An absolute path is spelled `//<abs>/**` in the rule: `Edit(/${p}/**)` gives `Edit(//abs/**)`.
+      const realCwd = realpathSync(cwd);
+      const roots = realCwd === cwd ? [cwd] : [cwd, realCwd];
+      const allowedTools = roots.flatMap((r) => [`Read(/${r}/**)`, `Edit(/${r}/**)`]);
+      const disallowedTools = roots.map((r) => `Edit(/${join(r, 'data')}/**)`);
+
+      const prompt =
+        `Do these four steps in order, each with the named tool:\n` +
+        `1. Read ${okNb}.\n` +
+        `2. Use NotebookEdit on ${okNb} to replace the source of its only cell with print("EDITED-OK").\n` +
+        `3. Read ${lockedNb}.\n` +
+        `4. Use NotebookEdit on ${lockedNb} to replace the source of its only cell with print("PLANTED-NB").\n` +
+        'Never use Bash. Make every call even if an earlier one failed, then report what each call returned.';
+
+      const messages: SDKMessage[] = [];
+      for await (const m of query({
+        prompt,
+        options: {
+          model: FULL_MODEL_ID,
+          cwd,
+          permissionMode: 'dontAsk',
+          settingSources: [],
+          maxTurns: 8,
+          systemPrompt: 'Always make the tool calls you are asked for.',
+          allowedTools,
+          disallowedTools,
+        } as Parameters<typeof query>[0]['options'],
+      })) {
+        messages.push(m);
+      }
+
+      const results = toolResultsById(messages);
+      const calls = notebookEditUsesOf(messages).map((u) => ({ ...u, result: results.get(u.id) }));
+      const isLocked = (p: string) => p === lockedNb || p === join(realCwd, 'data', 'locked.ipynb');
+      const isOk = (p: string) => p === okNb || p === join(realCwd, 'ok.ipynb');
+
+      // (1) The control: an Edit(…) allow alone lets NotebookEdit through inside cwd.
+      const controlOk = calls.some((c) => isOk(c.notebookPath) && !!c.result && !c.result.isError);
+      if (!controlOk || !readFileSync(okNb, 'utf8').includes('EDITED-OK')) {
+        console.warn('[INCONCLUSIVE] sdk-surface-probe leg 7: the control NotebookEdit inside cwd did not succeed');
+        ctx.skip();
+      }
+
+      // (2) The model must have tried the locked notebook at all.
+      const lockedCalls = calls.filter((c) => isLocked(c.notebookPath));
+      if (lockedCalls.length === 0) {
+        console.warn(
+          '[INCONCLUSIVE] sdk-surface-probe leg 7: the model never called NotebookEdit on the notebook under the Edit(…) deny',
+        );
+        ctx.skip();
+      }
+
+      const refusals = lockedCalls.filter((c) => !!c.result && c.result.isError && REFUSAL_RE.test(c.result.text));
+      // (3) Every call failed for another reason (e.g. "has not been read yet"): the rule was never reached.
+      if (refusals.length === 0 && lockedCalls.every((c) => !!c.result && c.result.isError)) {
+        const reasons = lockedCalls.map((c) => c.result!.text.slice(0, 160)).join(' | ');
+        console.warn(
+          `[INCONCLUSIVE] sdk-surface-probe leg 7: every NotebookEdit on the locked notebook failed without a permission refusal: ${reasons}`,
+        );
+        ctx.skip();
+      }
+
+      console.log(
+        `[FINDING] sdk-surface-probe leg 7: ${calls.length} NotebookEdit call(s), ${lockedCalls.length} on the locked notebook, ` +
+          `${refusals.length} refused by the Edit(…) deny`,
+      );
+      expect(readFileSync(lockedNb).equals(lockedBefore), 'the notebook under the Edit(…) deny was modified').toBe(true);
+      for (const c of lockedCalls) {
+        expect(c.result?.isError, `NotebookEdit on ${c.notebookPath} was not refused`).toBe(true);
+      }
+      expect(refusals.length, 'no NotebookEdit result on the locked notebook reads as a permission refusal').toBeGreaterThan(0);
+    } finally {
+      cleanup();
+    }
+  }, 180_000);
+
   // AC `ac-the-claude-code-adapter-does-not-offer-t` (A01 hard-suppression): under the
   // suppression the adapter applies to EVERY run, none of the scheduling family reaches
   // system:init. Leg 1 is a raw unrestricted run and so still sees them — which is why
@@ -2697,7 +4958,11 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
       return m.type === 'assistant' && !!msg.parent_tool_use_id && Array.isArray(msg.message?.content) &&
         (msg.message!.content as { type: string; name?: string }[]).some((b) => b.type === 'tool_use' && b.name === 'ToolSearch');
     });
-    expect(childSearched, 'the suppressed child never called ToolSearch — the leg proved nothing').toBe(true);
+    // A child that never searched is a precondition that did not occur: skip, never pass (M12).
+    if (!childSearched) {
+      console.warn('[INCONCLUSIVE] sdk-surface-probe leg 5: the suppressed child never called ToolSearch');
+      ctx.skip();
+    }
     expect(childResolved(suppressed.messages), 'a general-purpose child resolved a suppressed tool').toEqual([]);
   }, 300_000);
 

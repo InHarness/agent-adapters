@@ -88,8 +88,8 @@ describe('claude-code — crossSessionInbound is pinned to refuse', () => {
       permissions?: { allow?: string[]; deny?: string[] };
     };
     expect(settings.crossSessionInbound).toBe('refuse');
-    expect(settings.permissions?.deny).toEqual(expect.arrayContaining(['Read(/work/secret/**)']));
-    expect(settings.permissions?.allow).toEqual(expect.arrayContaining(['Read(/work/**)']));
+    expect(settings.permissions?.deny).toEqual(expect.arrayContaining(['Read(//work/secret/**)']));
+    expect(settings.permissions?.allow).toEqual(expect.arrayContaining(['Read(//work/**)']));
   });
 
   it('reports the pinned posture in the redacted sdkConfig on adapter_ready', async () => {

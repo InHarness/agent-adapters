@@ -15,8 +15,23 @@
 //   - 'hard' = OS-syscall enforcement (kernel blocks out-of-scope FS access:
 //     bubblewrap on Linux / seatbelt on macOS, or codex's OS sandbox).
 //   - 'soft' = model-visible permission rules only (the agent is told not to, but
-//     nothing at the OS level stops a subprocess).
+//     nothing at the OS level stops a subprocess). claude-code without an active
+//     OS sandbox (including hard→soft degradation) and gemini (always — its
+//     `includeDirectories` workspace is not OS-enforced) run soft.
 //   - 'none' = the adapter has no native primitive; the run proceeds unscoped.
+//
+// Hiding by reach class: under a requested scope the adapter does not merely
+// emit rules — it hides, whole, every M18 tool group that holds a built-in the
+// gate cannot bound at the run's post-degradation strength. Each built-in has a
+// reach class per strength: 'none' (no file reach), 'path-ruled' (reach set by a
+// path argument this gate's rules cover) or 'unconfinable' (reach the gate cannot
+// bound, e.g. a shell subprocess under soft). A group with any 'unconfinable'
+// member is hidden (soft: `shell` + `skills` + `orchestration` on claude-code,
+// `shell` on gemini; hard: `orchestration` on claude-code). Hiding is not a deny:
+// it fires no implication, and `autoApproveTools` may restore single identifiers
+// (not on gemini). The group computation lives in `pathScopeHiddenGroups`
+// (src/tool-groups.ts) and the per-adapter reach tables; this module only
+// resolves the strength the hiding is judged on.
 //
 // Declared-scope precedence is `disallowedPaths` > `allowedPaths` > the implicit
 // base (`cwd`). Scope is read+write combined (no read/write split yet — a noted

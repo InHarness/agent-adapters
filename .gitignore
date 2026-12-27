@@ -12,3 +12,7 @@ pages/
 .worktrees/
 # release skill: symlink into the monorepo skills/ (never public)
 .claude/skills/release-process
+
+# claude4spec (auto-added)
+*.deprecated
+# /claude4spec (auto-added)

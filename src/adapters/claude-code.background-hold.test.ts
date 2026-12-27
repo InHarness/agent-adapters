@@ -54,6 +54,60 @@ describe('suppressedBackgroundTaskTypes', () => {
     expect([...suppressedBackgroundTaskTypes(['web', 'file-read'])]).toEqual([]);
   });
 
+  const SOFT_HIDDEN = ['shell', 'skills', 'orchestration'];
+  const sorted = (s: ReadonlySet<string>) => [...s].sort();
+
+  it('path-scope hiding takes the same kinds: hidden shell → shell + monitor, hidden orchestration → workflow', () => {
+    expect(sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: SOFT_HIDDEN, restored: [] }))).toEqual([
+      'monitor',
+      'shell',
+      'workflow',
+    ]);
+    // Hard gate: only orchestration is hidden.
+    expect(sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: ['orchestration'], restored: [] }))).toEqual([
+      'workflow',
+    ]);
+    // Path-scope requested but nothing hidden → nothing suppressed.
+    expect(sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: [], restored: [] }))).toEqual([]);
+  });
+
+  it('a restored identifier brings back only the kind it starts', () => {
+    // Bash restores 'shell' only; 'monitor' needs Monitor.
+    expect(sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: SOFT_HIDDEN, restored: ['Bash'] }))).toEqual([
+      'monitor',
+      'workflow',
+    ]);
+    expect(
+      sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: SOFT_HIDDEN, restored: ['Bash', 'Monitor'] })),
+    ).toEqual(['workflow']);
+    expect(sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: SOFT_HIDDEN, restored: ['Monitor'] }))).toEqual([
+      'shell',
+      'workflow',
+    ]);
+    expect(sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: SOFT_HIDDEN, restored: ['Workflow'] }))).toEqual([
+      'monitor',
+      'shell',
+    ]);
+    // A sibling with no background kind restores nothing.
+    expect(
+      sorted(suppressedBackgroundTaskTypes([], { hiddenGroups: SOFT_HIDDEN, restored: ['TaskOutput', 'Skill'] })),
+    ).toEqual(['monitor', 'shell', 'workflow']);
+  });
+
+  it('a kind a deny removes stays removed whatever is restored', () => {
+    expect(
+      sorted(suppressedBackgroundTaskTypes(['shell', 'skills', 'orchestration'], { hiddenGroups: [], restored: ['Bash'] })),
+    ).toEqual(['monitor', 'shell', 'workflow']);
+    expect(
+      sorted(suppressedBackgroundTaskTypes(['orchestration'], { hiddenGroups: ['shell', 'skills'], restored: ['Bash', 'Workflow'] })),
+    ).toEqual(['monitor', 'workflow']);
+  });
+
+  it('outside path-scope Monitor\'s kind is not suppressed by the scheduling suppression', () => {
+    expect(suppressedBackgroundTaskTypes([]).has('monitor')).toBe(false);
+    expect(suppressedBackgroundTaskTypes([], undefined).has('monitor')).toBe(false);
+  });
+
   it('filters the projection kind by kind', () => {
     const r = createTaskRegistry();
     r.start('bg-shell', 'local_bash', 'sleep 5');

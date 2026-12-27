@@ -70,19 +70,46 @@ export function classifyTaskType(raw: unknown): { taskType: BackgroundTaskType; 
  * claude-code) leaves no kind at all, while an `orchestration` deny with `shell`
  * kept removes only `'workflow'`.
  *
+ * `pathScope` is the second route to the same kinds (M17 L2, M15): the groups
+ * path-scope hides at the run's post-degradation strength and the identifiers
+ * `autoApproveTools` restored from them. A hidden `shell` removes `'shell'` and
+ * `'monitor'`, a hidden `orchestration` removes `'workflow'`; a restored
+ * identifier brings back only the kind it starts — `Bash` brings back
+ * `'shell'`, `Monitor` brings back `'monitor'`, `Workflow` brings back
+ * `'workflow'` — never a sibling's. A kind a deny removes stays removed whatever
+ * is restored.
+ *
  * Suppression is a SKIP, never a degradation to report: the consumer removed the
- * tool that starts the kind, so its absence is the requested outcome. The
- * `claude_disallowBackgroundBash` lever is independent of this set.
+ * tool that starts the kind, or asked for the path-scope that hides it, so its
+ * absence is the requested outcome. The `claude_disallowBackgroundBash` lever is
+ * independent of this set.
  */
-export function suppressedBackgroundTaskTypes(groups: readonly string[]): ReadonlySet<BackgroundTaskType> {
+export function suppressedBackgroundTaskTypes(
+  groups: readonly string[],
+  pathScope?: { hiddenGroups: readonly string[]; restored: readonly string[] },
+): ReadonlySet<BackgroundTaskType> {
   const suppressed = new Set<BackgroundTaskType>();
   if (groups.includes('shell')) {
     suppressed.add('shell');
     suppressed.add('monitor');
   }
   if (groups.includes('orchestration')) suppressed.add('workflow');
+  if (pathScope) {
+    const hidden = pathScope.hiddenGroups.filter((g) => !groups.includes(g));
+    const restored = new Set(pathScope.restored);
+    for (const [group, kind, starter] of HIDDEN_KIND_STARTERS) {
+      if (hidden.includes(group) && !restored.has(starter)) suppressed.add(kind);
+    }
+  }
   return suppressed;
 }
+
+/** Each background kind with the group that holds the tool starting it, and that tool. */
+const HIDDEN_KIND_STARTERS: ReadonlyArray<readonly [string, BackgroundTaskType, string]> = [
+  ['shell', 'shell', 'Bash'],
+  ['shell', 'monitor', 'Monitor'],
+  ['orchestration', 'workflow', 'Workflow'],
+];
 
 /**
  * An agent-team teammate is NOT a subagent (M06): it is not an agent this run

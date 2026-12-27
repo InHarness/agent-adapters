@@ -407,8 +407,8 @@ adapter.execute({
 
 | Adapter | Behavior |
 |---|---|
-| **claude-code** | Full support — all 4 transport types. SDK handles connections natively. The key `workspace` is reserved by the CLI: a server under it is skipped with a warning. Under soft path-scope every supplied server stays callable (its file reach is not bounded by the scope). |
-| **gemini** | Stdio, SSE, HTTP — mapped to gemini-cli-core's `MCPServerConfig`. In-process (SDK) servers are skipped. |
+| **claude-code** | Full support — all 4 transport types. SDK handles connections natively. The key `workspace` is reserved by the CLI: a server under it is skipped with a warning. Under soft path-scope every supplied server stays callable (its file reach is not bounded by the scope): path-scope hides only built-in groups (`shell`, `skills`, `orchestration`, `product-files`), never a consumer MCP tool. |
+| **gemini** | Stdio, SSE, HTTP — mapped to gemini-cli-core's `MCPServerConfig`. In-process (SDK) servers are skipped. Path-scope hides only the built-in `shell` and `skills` (`activate_skill`) groups (and withholds `save_memory`), never a supplied server. |
 | **opencode** | Stdio only — other types are silently skipped. |
 | **codex** | No dynamic MCP configuration. The SDK does not expose MCP setup. Pre-configure servers via `codex mcp add` CLI or `~/.codex/config.toml`. A warning is logged if `mcpServers` is provided. |
 
@@ -1016,8 +1016,9 @@ engine-neutral terms and realized by each adapter with its own SDK primitive.
 
 ```ts
 type ToolGroup =
-  | 'shell' | 'file-read' | 'file-write' | 'web'
-  | 'delegation' | 'orchestration' | 'product-surface' | 'mcp-resources';
+  | 'shell' | 'skills' | 'file-read' | 'file-write' | 'web'
+  | 'delegation' | 'orchestration' | 'product-surface' | 'product-files'
+  | 'mcp-resources';
 
 await collectEvents(adapter.execute({
   prompt: 'Summarise this repo.',
@@ -1030,28 +1031,31 @@ await collectEvents(adapter.execute({
 | group | covers |
 |---|---|
 | `shell` | executing an OS command in any form, including background-process inspection and any general-purpose code-execution tool |
+| `skills` | invoking a skill — loading a bundle of instructions the run was given or discovered (claude-code `Skill`). Denied with `shell` on every adapter — see below. Added in 0.21.0 |
 | `file-read` | reading, listing or searching files |
 | `file-write` | creating, editing or deleting files, and persisting memory |
 | `web` | fetching URLs and web search |
 | `delegation` | spawning, listing or messaging a helper agent of this run (claude-code `Agent`/`Task`, `SendMessage`, `ListAgents`/`ListPeers`) — added in 0.9.12 |
 | `orchestration` | launching agent work of its own, outside this run's helpers (claude-code `Workflow`, `RemoteTrigger`) |
-| `product-surface` | addressing a human UI, the account or the host product rather than the task (claude-code `EnterPlanMode`/`ExitPlanMode`, `SendUserMessage`/`Brief`, `ReportFindings`, `SendFeedback`, notifications, proposals, artifacts, …) |
+| `product-surface` | addressing a human UI, the account or the host product rather than the task, without moving files (claude-code `EnterPlanMode`/`ExitPlanMode`, `ReportFindings`, `SendFeedback`, `ClaudeDesign`, onboarding, notifications, skill and goal proposals) |
+| `product-files` | product tools that move local files to or from a human UI, the account or a remote design or project surface, at a path the run does not bound (claude-code `SendUserMessage`/`Brief`, `Artifact`, `DesignSync`, `Projects`). On claude-code a `file-read` or `file-write` deny implies it, and path-scope hides it at both strengths. Added in 0.21.0 |
 | `mcp-resources` | the engine's **own** built-ins about MCP: listing and reading a server's resources, refreshing the MCP tool list (claude-code `ListMcpResources(Tool)`, `ReadMcpResource(Tool)`, `ReadMcpResourceDir(Tool)`, `RefreshMcpTools`). A consumer's `mcp__*` tools are never in a group |
 
 Every built-in an adapter knows is classified by exact name: into one group, into the
 **core** (tools the run itself depends on — on claude-code task tracking, `ToolSearch` and
 `AskUserQuestion` — never gated; `AskUserQuestion` is in the catalog only with `onUserInput`
 wired), or into the adapter-suppressed list. On claude-code
-the skill tool and every shell alias (`TaskOutput`/`TaskStop` and their old spellings,
-`Monitor`, `REPL`) are `shell` members. A name the adapter does not know is blocked under
-any deny.
+every shell alias (`TaskOutput`/`TaskStop` and their old spellings, `Monitor`, `REPL`) is a
+`shell` member, and the skill tool `Skill` is the `skills` member. A name the adapter does
+not know is blocked under any deny.
 
 The whole vocabulary of the installed version is exported as `ALL_TOOL_GROUPS`
 (`TOOL_GROUPS` stays as a deprecated alias of the same constant).
 
-> **The union keeps widening.** 0.9.12 added `delegation`; this release adds
-> `orchestration`, `product-surface` and `mcp-resources`. A consumer that `switch`es
-> exhaustively on `ToolGroup` must add an arm for each.
+> **The union keeps widening.** 0.9.12 added `delegation`; 0.15.0 added
+> `orchestration`, `product-surface` and `mcp-resources`; 0.21.0 adds `skills` and
+> `product-files`. A consumer
+> that `switch`es exhaustively on `ToolGroup` must add an arm for each.
 
 Denying `delegation` closes the delegation surface directly instead of relying on
 deny-propagation into each spawned helper. Denying any *other* group leaves it intact, so a
@@ -1069,6 +1073,32 @@ rather than being silently dropped.
 
 Absent or `[]` denies nothing — no group is gated (claude-code still applies its always-on
 scheduling suppression, see *Rules worth knowing*).
+
+#### `shell ⇒ skills` — a `shell` deny also denies `skills`
+
+A skill can drive the shell, so on **every** adapter a `shell` deny — named, from the
+plan-mode preset, or from the `keepToolGroups` complement — also denies `skills`. The
+implication is one-way: a `skills` deny never denies `shell`. `probeToolGating()` reports the
+added group as an extra record with `impliedBy: ['shell']`:
+
+```ts
+probeToolGating('claude-code', ['shell']);
+// [ { group: 'shell', ... },
+//   { group: 'skills', enforceable: true, strength: 'soft', escapeSurfaces: [...], impliedBy: ['shell'] },
+//   { group: 'orchestration', enforceable: true, strength: 'soft', escapeSurfaces: [...], impliedBy: ['shell'] } ]
+```
+
+Where `skills` has members but no primitive (opencode only — gemini removes `activate_skill`
+through `excludeTools`), the two directions differ:
+
+- a **requested** `skills` deny — named in `disallowedToolGroups`, or reached because
+  `keepToolGroups` leaves `skills` out — **refuses the run** like any unenforceable group;
+- the `skills` a `shell` deny **implies** is accepted: the `shell` deny is applied, and the
+  implied record is reported `{ enforceable: true, strength: 'soft' }` with the escape surface
+  `implied group with no primitive on this adapter; its members stay offered` — the skill
+  tool stays available.
+
+On codex there is no skill tool at the pin, so a `skills` deny is accepted as memberless.
 
 #### `keepToolGroups` — the upgrade-safe form
 
@@ -1093,7 +1123,12 @@ adapter.execute({
 - An unknown group string in it refuses the run with `AdapterToolPolicyError`, like in
   `disallowedToolGroups`.
 - It is fail-closed like any deny: on codex, which refuses `shell` and `file-read`, a keep
-  list must name both or the run is refused.
+  list must name both or the run is refused; on opencode, which refuses a
+  requested `skills` deny, it must name `skills`. If it leaves `shell` out, the `skills`
+  deny that `shell` deny implies is accepted: `skills` is reported soft and the skill tool
+  stays offered.
+- It must not name a group path-scope hides unless `autoApproveTools` restores at least one
+  of its identifiers — see *Path-scope hides what it cannot bound* below.
 
 #### `subagentsExclusive` — only your own helpers
 
@@ -1126,11 +1161,14 @@ probeToolGating('claude-code', ['web'], { subagentsExclusive: true });
 //     impliedBy: ['web', 'subagentsExclusive'] } ]
 ```
 
-The optional third argument carries `subagentsExclusive`; the two-argument call is unchanged.
+The optional third argument carries `subagentsExclusive` and the path-scope inputs
+(`pathScope`, `pathFields`, `autoApproveTools` — see *Know before you dispatch*); the
+two-argument call is unchanged.
 With no capability group, no `delegation` and no `subagentsExclusive`, nothing implies the
 deny — request `orchestration` yourself if the run must not start agents of its own. On
 opencode `impliedBy: ['file-read']` marks the `delegation` deny a `file-read` deny implies.
-The implication is adapter-local: no other adapter has orchestration tools.
+Both implications are adapter-local: no other adapter has orchestration tools. Only
+`shell ⇒ skills` holds on every adapter.
 
 #### Know before you dispatch
 
@@ -1155,18 +1193,56 @@ for (const r of probeToolGating('codex', ['shell', 'web'])) {
 A group with a documented escape surface is **never** reported `hard` — the probe reports
 `soft` and names the surface.
 
-| adapter | `shell` | `file-read` | `file-write` | `web` | `delegation` | `orchestration` | `product-surface` | `mcp-resources` | mechanism |
-|---|---|---|---|---|---|---|---|---|---|
-| claude-code | soft | soft | soft | soft | soft | soft | soft | soft | residual allow-list on `options.tools` + `disallowedTools` backstop |
-| codex | **refuses** | **refuses** | hard (coarse) | hard | soft¹ | soft¹ | soft¹ | soft¹ | `sandboxMode: 'read-only'` + the web-search toggle |
-| opencode | hard | hard | hard | hard | hard | soft¹ | soft¹ | soft¹ | server-side `permission` buckets with a `'*'` default |
-| gemini | soft | soft | soft | soft | soft | soft¹ | soft¹ | soft¹ | `excludeTools`, applied when the tool registry is built |
+The third argument takes the run context the result depends on:
+
+| option | meaning |
+|---|---|
+| `subagentsExclusive` | claude-code: implies an `orchestration` deny |
+| `pathScope` | the path-scope strength the run will get **after degradation** (`'soft'` / `'hard'` / `'none'`, as `probePathScope()` or `adapter_ready` reports it); `soft`/`hard` adds one record per group path-scope hides |
+| `pathFields` | the path fields the run declares (`'allowedPaths'`, `'disallowedPaths'`); a hidden group's record names them in `impliedBy` |
+| `autoApproveTools` | the run's `autoApproveTools`; an entry naming an identifier of a hidden group is reported in that group's `restoredBy` |
+
+```ts
+probeToolGating('claude-code', [], {
+  pathScope: 'soft',
+  pathFields: ['allowedPaths'],
+  autoApproveTools: ['Bash'],
+});
+// [ { group: 'shell', enforceable: true, strength: 'soft', escapeSurfaces: [...],
+//     impliedBy: ['allowedPaths'], restoredBy: { field: 'autoApproveTools', tools: ['Bash'] } },
+//   { group: 'skills', enforceable: true, strength: 'soft', escapeSurfaces: [...], impliedBy: ['allowedPaths'] },
+//   { group: 'orchestration', enforceable: true, strength: 'soft', escapeSurfaces: [...], impliedBy: ['allowedPaths'] },
+//   { group: 'product-files', enforceable: true, strength: 'soft', escapeSurfaces: [...], impliedBy: ['allowedPaths'] } ]
+```
+
+Records come in this order: the requested groups, then the groups a deny implies (each with
+`impliedBy` naming the implying groups or field), then the groups path-scope hides, in
+`ALL_TOOL_GROUPS` order (each with `impliedBy` naming the path fields, and `restoredBy` when
+`autoApproveTools` restored any of its identifiers). A group a deny removes is reported
+denied and never also hidden.
+
+| adapter | `shell` | `skills` | `file-read` | `file-write` | `web` | `delegation` | `orchestration` | `product-surface` | `product-files` | `mcp-resources` | mechanism |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| claude-code | soft | soft | soft | soft | soft | soft | soft | soft | soft | soft | residual allow-list on `options.tools` + `disallowedTools` backstop |
+| codex | **refuses** | soft¹ | **refuses** | hard (coarse) | hard | soft¹ | soft¹ | soft¹ | soft¹ | soft¹ | `sandboxMode: 'read-only'` + the web-search toggle |
+| opencode | hard | **refuses**² | hard | hard | hard | hard | soft¹ | soft¹ | soft¹ | soft¹ | server-side `permission` buckets with a `'*'` default |
+| gemini | soft | soft (`activate_skill`) | soft | soft | soft | soft | soft¹ | soft¹ | soft¹ | soft¹ | `excludeTools`, applied when the tool registry is built |
 
 ¹ **Memberless.** The adapter has no tool in that group at its pinned SDK, so there is nothing
 to remove: the deny is **accepted** (it does not refuse the run) and reported `soft` with the
 escape surface `no member at this pin; a member added by a peer-SDK bump is not gated until
 the mapping names it`. Only a group that has members but no primitive (`refuses` above)
 refuses the run. A codex `delegation` deny used to refuse; it is now accepted this way.
+
+² **No primitive for the skill tool.** opencode has a `skill` tool but no confirmed permission
+bucket for it. A requested `skills` deny — named, or left out of `keepToolGroups` — refuses
+the run. The `skills` deny a `shell` deny implies is accepted and reported `soft`, and the
+skill tool stays offered (see `shell ⇒ skills` above).
+
+On gemini `skills` maps to the skill-activation tool `activate_skill`, excluded from the tool
+registry like the other groups: a requested `skills` deny (named, left out of
+`keepToolGroups`, or implied by a `shell` deny, plan mode included) excludes it and is
+reported `soft`. Until 0.21.0 gemini refused a requested `skills` deny.
 
 On gemini a `file-read` deny alone is still bypassable through the SDK's own
 `codebase_investigator` subagent — deny `delegation` too for a read boundary.
@@ -1179,20 +1255,34 @@ available so it can hand that research to a helper) and inherits the
 fail-closed posture. Preset and explicit groups are **unioned**, so plan mode can be
 widened but never weakened. The exported constant is `PLAN_MODE_DENY_GROUPS`.
 
-On claude-code the preset's `shell` deny implies `orchestration` (see above). It does not
-deny `product-surface`: a plan-mode run keeps `ExitPlanMode` unless you deny
-`product-surface` yourself.
+On every adapter the preset's `shell` deny implies `skills`; on opencode that implied deny is
+accepted and the skill tool stays offered, on gemini it excludes `activate_skill` (see
+`shell ⇒ skills` above). On claude-code the preset's `shell` deny also implies
+`orchestration`, and its `file-write` deny implies `product-files` (the file-read/file-write
+implication), so a plan-mode run loses `SendUserMessage`/`Brief`, `Artifact`, `DesignSync` and
+`Projects`. It does not deny `product-surface`: a plan-mode run keeps `EnterPlanMode` and
+`ExitPlanMode` unless you deny `product-surface` yourself.
 
 #### Rules worth knowing
 
-- A deny outranks `autoApproveTools`, and outranks an M15 path-scope allow rule.
+- **Four layers, in this order.** (1) The M18 deny — named, from the plan-mode preset, from
+  the `keepToolGroups` complement, or added by an implication — wins: neither
+  `autoApproveTools` nor a path-scope allow rule re-admits a denied tool. (2) Path-scope
+  hides the groups its gate cannot bound at the strength the run gets after degradation;
+  hiding is not a deny and fires no implication, and a group already denied in layer 1 is
+  reported denied, not hidden. (3) `autoApproveTools` restores single identifiers of a hidden
+  group. (4) A group `keepToolGroups` names that layer 2 hides and layer 3 restores nothing of
+  refuses the run. See *Path-scope hides what it cannot bound*.
 - **Built-ins only.** An MCP tool is never denied by group — names are opaque and cannot be
   reliably classified. A filesystem MCP server survives a `file-read` + `file-write` deny;
   the remedy is to withhold the server.
 - Denying `file-read`/`file-write` while `shell` stays available emits one `warning`: it is
   not a filesystem boundary, because the shell reaches the same files.
 - With `shell` denied there is no background-task capability: no `background_task_*` events
-  and `result.backgroundTasks` is never populated.
+  and `result.backgroundTasks` is never populated. On claude-code a group path-scope hides
+  removes the task kinds its tools start — a hidden `shell` the shell and monitor tasks, a
+  hidden `orchestration` the workflow tasks — and a restored identifier brings back only the
+  kind it starts (`Bash` → shell, `Monitor` → monitor, `Workflow` → workflow).
 - **claude-code never offers the harness scheduling tools** (`ScheduleWakeup`, `CronCreate`,
   `CronList`, `CronDelete`) — on every run and to every subagent, with no config to turn it
   back on. Under headless drive they are inert: the session closes at `result` and the
@@ -1210,10 +1300,25 @@ deny `product-surface`: a plan-mode run keeps `ExitPlanMode` unless you deny
 
 Bound where the agent's file tools may read and write: `cwd ∪ allowedPaths`, minus
 `disallowedPaths` (`disallowedPaths` > `allowedPaths` > `cwd`). Whether an adapter honors
-the fields is `architectureCapabilities(arch).pathScope`; the enforcement strength (hard,
-OS-enforced / soft, model-visible) is reported by `probePathScope()` and by the
-`adapter_ready` event. An adapter that cannot honor them emits a one-shot `warning` and runs
-unscoped. Both fields are immutable on resume.
+the fields is `architectureCapabilities(arch).pathScope`; the enforcement strength (hard: OS
+sandbox for subprocesses on top of the permission rules; soft: permission rules only) is
+reported by `probePathScope()` and by the `adapter_ready` event. An
+adapter that cannot honor them emits a one-shot `warning` and runs unscoped. Both fields are
+immutable on resume.
+
+**What hard means on claude-code.** Both strengths run the same permission mechanism:
+`permissionMode: 'dontAsk'` (default-deny) with `Read(…)`/`Edit(…)` allow rules for
+`cwd ∪ allowedPaths`, `Read(…)`/`Edit(…)` deny rules for `disallowedPaths`, one
+`mcp__<server>__*` rule per server you pass, and a by-name `allow` rule for every reach-free
+built-in still offered (never `AskUserQuestion`, which the hook answers). `Edit(…)` also
+bounds `Write`, so no `Write(` rule is generated. A confirmed hard gate (opt-in
+`claude_sandbox.enabled` on a host with bubblewrap or seatbelt) keeps all of that, extends the
+by-name rules to `Bash`, `Monitor`, `REPL` and `Skill`, and adds `options.sandbox`, which
+bounds **subprocesses** at the OS level (managed allow-read confinement included). The
+built-in file tools stay bounded by the permission rules at both strengths; they are not
+OS-enforced. A hard request on a host with no OS sandbox degrades to soft with a `warning`:
+the gate is model-visible and its subprocesses are no longer OS-bounded. On codex, hard is the
+OS sandbox posture.
 
 **MCP servers are outside the scope.** Path-scope bounds the built-in file tools, not the
 servers you pass in `mcpServers`: no strength, soft or hard, withholds a server you passed,
@@ -1221,15 +1326,59 @@ and its file reach is not bounded by the scope. On claude-code under soft scope 
 supplied server stays callable. To keep files out of a server's reach, do not pass the
 server.
 
-**Orchestration is outside the scope too.** Path-scope gates no orchestration tool. Where
-one is callable — pre-approved through `autoApproveTools` under the soft gate, or offered
-under the hard gate, which bounds the filesystem rather than the tool set — the agents it
-launches run outside the subagent propagation that carries the parent's allow/deny rules to
-a subagent, so the filesystem ceiling does not reach them. On claude-code with no
-pre-approval the soft gate withholds orchestration tools as it withholds shell and web. If
-the ceiling must hold for every agent the run can start, deny `orchestration`
-(`disallowedToolGroups: ['orchestration']`); on claude-code a `shell`, `file-read`,
-`file-write` or `web` deny implies it.
+#### Path-scope hides what it cannot bound
+
+A built-in whose reach no surface of the gate bounds — a shell, a skill that can drive one,
+an orchestrator that launches agents outside the run — would walk past the scope. So
+path-scope **hides the whole group** of such a tool, at the strength the run gets **after
+degradation** (a hard request on a host with no OS sandbox runs soft and hides the soft set):
+
+| adapter | soft gate hides | hard gate hides |
+|---|---|---|
+| claude-code | `shell`, `skills`, `orchestration`, `product-files` (`Bash`, `Monitor`, `REPL`, `Skill`, `Workflow`, `RemoteTrigger`, `SendUserMessage`/`Brief`, `Artifact`, `DesignSync`, `Projects` are unbounded under permission rules) | `orchestration`, `product-files` (the OS sandbox bounds the subprocesses of `Bash` and `Monitor`, so `shell` and `skills` stay offered; nothing bounds the agents `Workflow` and `RemoteTrigger` launch nor the files the `product-files` tools move) |
+| gemini | `shell` (`run_shell_command` and the background-process tools) and `skills` (`activate_skill`, which can load skills discovered outside `cwd`); `save_memory` is also withheld under any scope — it writes the global `~/.gemini/GEMINI.md` — but `write_file` and `replace` stay, so `file-write` is not hidden | — (gemini's gate is soft) |
+| codex | — (codex has no soft gate) | — (the OS sandbox bounds writes to `cwd ∪ allowedPaths`; `disallowedPaths` is not enforced, with a `warning`) |
+| opencode | — (path-scope is not honoured) | — |
+
+Hiding is not a deny: it fires no implication (a hidden `shell` does not deny `skills` or
+`orchestration`), and a group a deny already removes is reported denied, not hidden. The
+other groups stay callable: on claude-code at either strength the file tools ride the path
+rules, and the web, delegation, `mcp-resources`, worktree and `product-surface` tools
+(`ClaudeDesign` and the plan-mode tools included) are offered. Consumer MCP tools are never
+hidden.
+
+Whether the sandbox reaches `REPL` and `Skill` at hard is not verified yet; they count as
+bounded until it is. Should it turn out not to reach them, path-scope will hide `shell` and
+`skills` at hard as well.
+
+**`autoApproveTools` restores single identifiers.** Naming an identifier of a hidden group in
+`autoApproveTools` brings back that identifier only — visible and callable, with a reach the
+scope does not bound, by your choice. Its siblings stay hidden (restoring `Bash` does not
+restore `Monitor`; an alias is a name of its own), a subagent keeps a restored tool its
+definition names, and nothing a deny removed is ever restored. The probe reports it as
+`restoredBy: { field: 'autoApproveTools', tools: [...] }` on the hidden group's record (see
+*Know before you dispatch*). **gemini cannot restore**: it has no auto-approval primitive and
+ignores `autoApproveTools` with a warning, so a hidden group stays hidden there.
+
+**A kept group that stays hidden refuses the run.** If `keepToolGroups` names a group
+path-scope hides and `autoApproveTools` restores none of its identifiers, the run is refused
+before dispatch with `AdapterToolPolicyError`. The error's message names each such group
+with the identifiers that could restore it (none on gemini) and both ways out; these are
+not exposed as structured fields on the error. One restored
+identifier is enough. The ways out: leave the group out of `keepToolGroups`, or restore the
+identifiers you want — on gemini only the first. The check is judged on the
+post-degradation strength, and never fires for `disallowedToolGroups` alone or for a kept
+group a deny already removes (a preset, or `shell ⇒ skills` under `keepToolGroups:
+['skills']`).
+
+**Orchestration agents are outside the scope.** The agents an orchestration tool launches
+run outside the subagent propagation that carries the parent's allow/deny rules to a
+subagent, so the filesystem ceiling does not reach them. That is why path-scope hides
+`orchestration` on claude-code at both strengths; restoring `Workflow` or `RemoteTrigger`
+through `autoApproveTools` reopens that hole by your choice. If the ceiling must hold for
+every agent the run can start, deny `orchestration` (`disallowedToolGroups:
+['orchestration']`) rather than relying on hiding; on claude-code a `shell`, `file-read`,
+`file-write`, `web` or `delegation` deny implies it.
 
 <!-- anchor: xnf2ezp3 -->
 ### Architecture-specific config

@@ -119,6 +119,11 @@ function getAvailablePort(): number {
 // real vocabulary IS the escape surface described above.
 const OPENCODE_PERMISSION_BUCKETS: Record<ToolGroup, string[]> = {
   shell: ['bash'],
+  // No confirmed bucket covers the native `skill` tool (M18 matrix: NONE). A
+  // requested `skills` deny is refused before this table is read; the `skills`
+  // a `shell` deny implies writes no bucket and the tool stays offered
+  // (degradation rule 1).
+  skills: [],
   'file-read': ['read', 'list', 'grep', 'glob', 'codesearch'],
   'file-write': ['edit', 'write', 'patch'],
   web: ['webfetch', 'websearch'],
@@ -127,13 +132,16 @@ const OPENCODE_PERMISSION_BUCKETS: Record<ToolGroup, string[]> = {
   delegation: ['task'],
   // No member at the pin (M18 L2 `∅`): no permission bucket launches workflows
   // or remote agents, addresses a human UI / the account / notifications / the
-  // harness's own modes, or reads MCP resources. A deny is accepted, writes no
+  // harness's own modes, moves a local file to or from a path the run does not
+  // bound, or reads MCP resources. A deny is accepted, writes no
   // bucket, and the probe reports `soft` with the memberless escape surface.
   // L7 pin-bump audit (A03): every bump of `@opencode-ai/sdk` OR the `opencode`
-  // binary checks that no tool or bucket appeared in these three classes — one
-  // that did is ungated until this table names it.
+  // binary checks that no tool or bucket appeared in `orchestration`,
+  // `product-surface`, `product-files` or `mcp-resources` — one that did is
+  // ungated until this table names it.
   orchestration: [],
   'product-surface': [],
+  'product-files': [],
   'mcp-resources': [],
 };
 

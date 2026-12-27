@@ -59,11 +59,12 @@ import {
   checkToolPolicy,
   resolveDeniedGroups,
   probeToolGating,
+  resolvePathScopeHiding,
   isPorousCombination,
   porousCombinationWarning,
   CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE,
 } from '../tool-groups.js';
-import type { ToolGroup } from '../tool-groups.js';
+import type { ToolGroup, PathScopeField, PathScopeReachClass } from '../tool-groups.js';
 import {
   createTaskRegistry,
   createBackgroundHold,
@@ -76,6 +77,8 @@ import {
 } from './claude-code.background-hold.js';
 
 import { claimSdkMcpInstances, releaseSdkMcpInstances, mcpInstanceReuseError } from '../mcp.js';
+import { realpathSync } from 'node:fs';
+import { basename, dirname, join, resolve as resolvePath } from 'node:path';
 
 // Re-export generic MCP builder from the library
 export { createMcpServer, mcpTool } from '../mcp.js';
@@ -190,8 +193,8 @@ const TASK_NON_TODO_INPUT_KEYS = new Set([
  * schemas name a tool this inventory does not know.
  *
  * The three lists together are A01's "Tool inventory classification" table:
- * 52 identifiers plus 12 aliases, 64 names — 41 in groups (`shell` 6,
- * `file-read` 4, `file-write` 6, `web` 2, `delegation` 3, `orchestration` 2,
+ * 52 identifiers plus 12 aliases, 64 names — 41 in groups (`shell` 5,
+ * `skills` 1, `file-read` 4, `file-write` 6, `web` 2, `delegation` 3, `orchestration` 2,
  * `product-surface` 14, `mcp-resources` 4, counted as identifiers), 7 core and
  * 4 adapter-suppressed. A name in none of them is unknown and is blocked under
  * any deny.
@@ -202,9 +205,6 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // subagents alike, so a `shell` deny also takes away reading a subagent's task
   // output; a run that wants delegation without shell accepts that. `Monitor`
   // streams a shell command's output; `REPL` is general-purpose code execution.
-  // `Skill` is a shell member too (M05): a skill routinely tells the model to run
-  // commands, so leaving it under a `shell` deny would reopen the group through
-  // the front door — and a deny of any other group leaves it untouched.
   shell: [
     'Bash',
     'TaskOutput',
@@ -217,8 +217,11 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
     'KillShell',
     'Monitor',
     'REPL',
-    'Skill',
   ],
+  // `Skill` (M05, M18): its own group. A skill routinely tells the model to run
+  // commands, so a `shell` deny also denies `skills` (`shell ⇒ skills`, see
+  // impliedGroups in src/tool-groups.ts); a `skills` deny leaves `shell` alone.
+  skills: ['Skill'],
   'file-read': ['Read', 'Grep', 'Glob', 'NotebookRead'],
   // `save_memory`-equivalent persistence counts as a write; so does creating or
   // leaving a git worktree, which writes a directory tree.
@@ -239,28 +242,33 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // capability groups, `delegation` and `subagentsExclusive` (M18, A01).
   orchestration: ['Workflow', 'RemoteTrigger'],
   // Tools addressing a human UI, the account or the host product rather than the
-  // task: plan-mode transitions, user messaging, review/feedback/design surfaces,
-  // onboarding, notifications, proposals and artifacts. No capability group
-  // implies this one — a plan-mode run keeps `ExitPlanMode` unless
-  // `product-surface` itself is denied.
+  // task: plan-mode transitions, review/feedback/design surfaces, onboarding,
+  // notifications and proposals. No capability group implies this one — a
+  // plan-mode run keeps `ExitPlanMode` unless `product-surface` itself is denied.
   'product-surface': [
     'EnterPlanMode',
     'ExitPlanMode',
-    'SendUserMessage',
-    'Brief',
     'ReportFindings',
     'SendFeedback',
     'ClaudeDesign',
-    // Exposed at system:init on 0.3.263 but absent from sdk-tools.d.ts — found by
-    // the `sdk-surface-probe` e2e scenario, the only thing that can see such names.
-    'DesignSync',
-    'Projects',
     'ShowOnboardingRolePicker',
     'ReadNotifications',
     'ProposeSkills',
     'ProposeGoal',
-    'Artifact',
     'PushNotification',
+  ],
+  // Product tools that move local files to or from a human UI, the account or a
+  // remote design or project surface, at a path the run does not bound:
+  // attachments of out-of-band user messages, artifacts, design and project
+  // synchronisation. Path-scope hides this group at both strengths.
+  'product-files': [
+    'SendUserMessage',
+    'Brief',
+    'Artifact',
+    // Exposed at system:init on 0.3.263 but absent from sdk-tools.d.ts — found by
+    // the `sdk-surface-probe` e2e scenario, the only thing that can see such names.
+    'DesignSync',
+    'Projects',
   ],
   // The engine's OWN built-ins about MCP (M04): listing a server's resources,
   // reading a resource or a resource directory, refreshing the MCP tool list.
@@ -330,6 +338,82 @@ export function claudeCodeMcpAllowRule(key: string): string {
   return `mcp__${claudeCodeMcpServerIdentifier(key)}__*`;
 }
 
+/** Resolves a path to its canonical spelling; `realpathSync.native` by default. */
+export type ClaudeCodePathRealpath = (p: string) => string;
+
+/** True for the errors that mean "this path (or a segment of it) does not exist". */
+function isMissingPathError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+/**
+ * The spellings a soft/hard path-scope rule is emitted in for one absolute path
+ * (M15/A01, *Spelling of a path rule*): `[p]`, or `[p, real]` when the path's
+ * canonical spelling differs from the one given (a symlinked prefix, e.g. macOS
+ * `/var/…` → `/private/var/…`). Never a duplicate; the given spelling comes first.
+ *
+ * - `p` exists: `real = realpath(p)`.
+ * - `p` does not exist (D26): `real` = `realpath` of the longest existing ancestor
+ *   + the remaining segments unchanged, so a not-yet-created `disallowedPaths`
+ *   directory under a symlinked prefix is still denied in the other spelling.
+ * - A `realpath` error on an ancestor other than "does not exist" never aborts
+ *   the run: the path keeps its one given spelling.
+ *
+ * Pure apart from the injected `realpath` (unit tests pass a fake one).
+ */
+export function claudeCodePathRuleSpellings(
+  p: string,
+  realpath: ClaudeCodePathRealpath = realpathSync.native,
+): string[] {
+  let real: string | undefined;
+  try {
+    real = realpath(p);
+  } catch (err) {
+    if (!isMissingPathError(err)) return [p];
+    // D26: walk up to the longest existing ancestor, keeping the rest verbatim.
+    const rest: string[] = [basename(p)];
+    let ancestor = dirname(p);
+    for (;;) {
+      try {
+        real = join(realpath(ancestor), ...rest);
+        break;
+      } catch (ancestorErr) {
+        if (!isMissingPathError(ancestorErr)) return [p];
+        const parent = dirname(ancestor);
+        if (parent === ancestor) return [p];
+        rest.unshift(basename(ancestor));
+        ancestor = parent;
+      }
+    }
+  }
+  if (real === undefined || real === '' || real === p || real === resolvePath(p)) return [p];
+  return [p, real];
+}
+
+/**
+ * One path-scope permission rule. The CLI reads a single leading `/` in a rule
+ * path as relative to the settings location (A01 L7), so an absolute `p` is
+ * written with a doubled leading slash: `Read(//<abs>/**)`, `Edit(//<abs>/**)`.
+ * No rule ever names `Write(`: `Edit(…)` also bounds `Write`.
+ */
+export function claudeCodePathRule(tool: 'Read' | 'Edit', p: string): string {
+  return `${tool}(/${p}/**)`;
+}
+
+/**
+ * The `realpath` the path-scope block resolves rule spellings with. A module-level
+ * seam so adapter-level unit tests can stay platform-independent (e.g. identity on
+ * macOS, where `/tmp` and `tmpdir()` sit under symlinks). Not re-exported from
+ * `src/index.ts`.
+ */
+let claudeCodePathRealpath: ClaudeCodePathRealpath = realpathSync.native;
+
+/** Test seam: replace the path-scope `realpath`; no argument restores the default. */
+export function setClaudeCodePathRealpathForTests(fn?: ClaudeCodePathRealpath): void {
+  claudeCodePathRealpath = fn ?? realpathSync.native;
+}
+
 /**
  * The deny list actually sent to the SDK: the run's group deny (if any) plus the
  * hard-suppressed harness tools, deduplicated. The single place the suppression
@@ -364,33 +448,245 @@ export function claudeCodeKnownBuiltins(): string[] {
   ];
 }
 
+/** One identifier's path-scope reach class at the soft gate and at a confirmed hard gate. */
+export interface ClaudeCodeReach {
+  soft: PathScopeReachClass;
+  hard: PathScopeReachClass;
+}
+
+const REACH_NONE: ClaudeCodeReach = { soft: 'none', hard: 'none' };
+const REACH_PATH_RULED: ClaudeCodeReach = { soft: 'path-ruled', hard: 'path-ruled' };
+/** Unconfinable under permission rules; bounded by the OS sandbox at a hard gate. */
+const REACH_SANDBOXED: ClaudeCodeReach = { soft: 'unconfinable', hard: 'path-ruled' };
+const REACH_UNCONFINABLE: ClaudeCodeReach = { soft: 'unconfinable', hard: 'unconfinable' };
+
 /**
- * The residual allow-list + its deny backstop for a set of denied groups.
+ * The per-identifier reach table (A01 "Tool inventory classification", reach
+ * columns; class meanings M15 L1): every name the inventory gives a group or the
+ * core — aliases included, each carrying its identifier's classes — mapped to its
+ * reach class at the soft gate and at a confirmed hard gate.
  *
- * Takes the EFFECTIVE deny set as given — it adds no implication of its own.
- * `runSession` passes the resolved groups plus the implied `orchestration`
- * (A01/M18 L2), and every subagent definition is narrowed against the result.
+ * - `Monitor` at hard is `path-ruled`: the OS sandbox bounds the subprocess it
+ *   starts (measured live 2026-12-27).
+ * - `REPL` and `Skill` at hard are `open (pending verification)`: no surface is
+ *   named yet that bounds them (neither is shown to run what it executes as a
+ *   sandboxed subprocess, and no permission rule names a path argument of
+ *   theirs). Both count as `path-ruled` at hard until the
+ *   verification lands, so they stay `REACH_SANDBOXED` and `shell` and
+ *   `skills` stay visible at hard. Should the sandbox be shown not to reach
+ *   them, they become `unconfinable` at hard and the hiding rule hides `shell`
+ *   and `skills` at hard too.
+ * - `NotebookEdit` is `path-ruled` at both strengths: the `Edit(…)` rule
+ *   bounds it (allow and deny, measured live 2026-12-27).
+ * - The `product-files` identifiers (`SendUserMessage`/`Brief`, `Artifact`,
+ *   `DesignSync`, `Projects`) move local files at paths the run does not bound:
+ *   `unconfinable` at both strengths, so path-scope hides `product-files` at
+ *   soft and at hard. The rest of `product-surface` (`ClaudeDesign` included)
+ *   is `none`.
+ * - The adapter-suppressed names are never offered, take no part in the hiding
+ *   rule and are not in this table.
  *
- * Returns `undefined` when nothing is denied — the caller then leaves
- * `options.tools` unset (the SDK default catalogue). `options.disallowedTools`
- * is set regardless: it always carries CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
- * so an ungated run is identical to the pre-M18 behaviour except for that one
- * field. The suppressed names never appear in `allow`.
+ * Under any requested path-scope a name absent from this table is not offered:
+ * {@link buildClaudeCodeToolPolicy} keeps only names it lists. The groups the
+ * hiding rule hides per strength (`pathScopeHiddenGroups` in src/tool-groups.ts)
+ * are exactly the groups holding an `unconfinable` identifier here; a unit test
+ * holds the two equal.
+ */
+export const CLAUDE_CODE_REACH: Readonly<Record<string, ClaudeCodeReach>> = {
+  // shell
+  Bash: REACH_SANDBOXED,
+  TaskOutput: REACH_NONE,
+  BashOutput: REACH_NONE,
+  AgentOutput: REACH_NONE,
+  BashOutputTool: REACH_NONE,
+  AgentOutputTool: REACH_NONE,
+  TaskStop: REACH_NONE,
+  KillBash: REACH_NONE,
+  KillShell: REACH_NONE,
+  Monitor: REACH_SANDBOXED, // hard: path-ruled (measured)
+  REPL: REACH_SANDBOXED, // hard: open (pending verification) — counts as path-ruled until verified
+  // skills
+  Skill: REACH_SANDBOXED, // hard: open (pending verification) — counts as path-ruled until verified
+  // file-read
+  Read: REACH_PATH_RULED,
+  Grep: REACH_PATH_RULED,
+  Glob: REACH_PATH_RULED,
+  NotebookRead: REACH_PATH_RULED,
+  // file-write — the worktree tools create the worktree at a fixed place under `cwd`
+  Write: REACH_PATH_RULED,
+  Edit: REACH_PATH_RULED,
+  MultiEdit: REACH_PATH_RULED,
+  // path-ruled at both strengths, bounded by `Edit(…)`. No withhold branch.
+  NotebookEdit: REACH_PATH_RULED,
+  EnterWorktree: REACH_NONE,
+  ExitWorktree: REACH_NONE,
+  // web
+  WebFetch: REACH_NONE,
+  WebSearch: REACH_NONE,
+  // delegation — reach equals the run's (M06)
+  Agent: REACH_NONE,
+  Task: REACH_NONE,
+  SendMessage: REACH_NONE,
+  ListAgents: REACH_NONE,
+  ListPeers: REACH_NONE,
+  // orchestration — outside M06's propagation, no surface bounds them
+  Workflow: REACH_UNCONFINABLE,
+  RemoteTrigger: REACH_UNCONFINABLE,
+  // product-surface
+  EnterPlanMode: REACH_NONE,
+  ExitPlanMode: REACH_NONE,
+  ReportFindings: REACH_NONE,
+  SendFeedback: REACH_NONE,
+  ClaudeDesign: REACH_NONE,
+  ShowOnboardingRolePicker: REACH_NONE,
+  ReadNotifications: REACH_NONE,
+  ProposeSkills: REACH_NONE,
+  ProposeGoal: REACH_NONE,
+  PushNotification: REACH_NONE,
+  // product-files
+  SendUserMessage: REACH_UNCONFINABLE,
+  Brief: REACH_UNCONFINABLE,
+  Artifact: REACH_UNCONFINABLE,
+  DesignSync: REACH_UNCONFINABLE,
+  Projects: REACH_UNCONFINABLE,
+  // mcp-resources
+  ListMcpResourcesTool: REACH_NONE,
+  ListMcpResources: REACH_NONE,
+  ReadMcpResourceTool: REACH_NONE,
+  ReadMcpResource: REACH_NONE,
+  ReadMcpResourceDirTool: REACH_NONE,
+  ReadMcpResourceDir: REACH_NONE,
+  RefreshMcpTools: REACH_NONE,
+  // core
+  TodoWrite: REACH_NONE,
+  TaskCreate: REACH_NONE,
+  TaskGet: REACH_NONE,
+  TaskUpdate: REACH_NONE,
+  TaskList: REACH_NONE,
+  ToolSearch: REACH_NONE,
+  AskUserQuestion: REACH_NONE,
+};
+
+/**
+ * The reach class of one name at one confirmed gate strength, or `undefined` for
+ * a name the reach table does not list (unknown — blocked under path-scope).
+ */
+export function claudeCodeReachClass(
+  name: string,
+  strength: 'soft' | 'hard',
+): PathScopeReachClass | undefined {
+  return Object.prototype.hasOwnProperty.call(CLAUDE_CODE_REACH, name) ? CLAUDE_CODE_REACH[name][strength] : undefined;
+}
+
+/** The path-scope inputs of {@link buildClaudeCodeToolPolicy}: present iff path-scope is requested. */
+export interface ClaudeCodePathScopePolicy {
+  /**
+   * The groups path-scope hides at the run's strength after degradation, less
+   * every group the layer-1 deny removes (`resolvePathScopeHiding(…).hidden`).
+   */
+  hiddenGroups: readonly ToolGroup[];
+  /** The identifiers of a hidden group `autoApproveTools` restored. */
+  restored: readonly string[];
+}
+
+/**
+ * The residual allow-list + its deny backstop.
+ *
+ * Takes the EFFECTIVE (layer-1) deny set as given — it adds no implication of its
+ * own. `runSession` passes the resolved groups plus the implied groups, read
+ * through `probeToolGating` exactly as the probe reports them — `skills` from a
+ * `shell` deny, `orchestration` (A01/M18 L2), and `product-files` from a file
+ * deny — and every subagent definition is narrowed against the result.
+ *
+ * `pathScope` is passed whenever path-scope is requested (A01 — the residual tool
+ * list is always built). The hidden groups are left out of `allow` — hiding is
+ * an omission from `options.tools`, never a `disallowedTools` entry, so `deny`
+ * carries only the layer-1 deny — and the restored identifiers are added back.
+ * Under path-scope `allow` also keeps only names {@link CLAUDE_CODE_REACH} lists,
+ * so a name missing from the reach table is never offered.
+ *
+ * Returns `undefined` when nothing is denied and path-scope is not requested —
+ * the caller then leaves `options.tools` unset (the SDK default catalogue).
+ * `options.disallowedTools` is set regardless: it always carries
+ * CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS, so an ungated run is identical to the
+ * pre-M18 behaviour except for that one field. The suppressed names never appear
+ * in `allow`.
  */
 export function buildClaudeCodeToolPolicy(
   deniedGroups: readonly ToolGroup[],
+  pathScope?: ClaudeCodePathScopePolicy,
 ): { allow: string[]; deny: string[] } | undefined {
-  if (deniedGroups.length === 0) return undefined;
+  if (deniedGroups.length === 0 && pathScope === undefined) return undefined;
   const denied = new Set(deniedGroups);
+  const hidden = new Set((pathScope?.hiddenGroups ?? []).filter((g) => !denied.has(g)));
 
   const deny = [...denied].flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]);
-  const allow = [
+  const deniedNames = new Set(deny);
+  const residual = [
     ...CLAUDE_CODE_CORE_TOOLS,
     ...(Object.keys(CLAUDE_CODE_TOOL_GROUPS) as ToolGroup[])
-      .filter((g) => !denied.has(g))
+      .filter((g) => !denied.has(g) && !hidden.has(g))
       .flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]),
   ];
+  if (pathScope === undefined) return { allow: residual, deny };
+
+  // A restored identifier is one of a hidden group's names; one a deny removed,
+  // or one the adapter suppresses, is never re-admitted.
+  const hiddenNames = new Set([...hidden].flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]));
+  const restored = pathScope.restored.filter(
+    (t) => hiddenNames.has(t) && !deniedNames.has(t) && !CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS.includes(t),
+  );
+  const allow = [...new Set([...residual, ...restored])].filter((t) =>
+    Object.prototype.hasOwnProperty.call(CLAUDE_CODE_REACH, t),
+  );
   return { allow, deny };
+}
+
+/**
+ * The identifiers that get a by-name `allow` rule at a confirmed hard gate only
+ * (A01 — Hard gate): the OS sandbox bounds the subprocesses `Bash` and `Monitor`
+ * start, and `REPL`/`Skill` count as path-ruled at hard until their verification
+ * lands, so all four stay callable at hard. Each gets its rule only while it is
+ * on the residual list — a `shell` deny removes all four (`shell ⇒ skills`), a
+ * `skills` deny removes `Skill`.
+ */
+const CLAUDE_CODE_HARD_NAME_RULE_TOOLS: readonly string[] = ['Bash', 'Monitor', 'REPL', 'Skill'];
+
+/**
+ * The by-name `permissions.allow` rules of the path-scope gate at either strength
+ * (A01 — "By-name `allow` rules make every visible built-in callable"; both
+ * strengths run `dontAsk`), in residual-list order: one rule per identifier of
+ * `residual` (the run's residual `options.tools`, {@link buildClaudeCodeToolPolicy}'s
+ * `allow`) whose reach class is `none` in {@link CLAUDE_CODE_REACH}, under every
+ * name the inventory gives it, aliases included, so the web tools get `WebFetch`
+ * and `WebSearch` by name and never a wildcard; plus one rule per identifier
+ * `autoApproveTools` restored that made it onto the residual list. At strength
+ * `hard` only, `Bash`, `Monitor`, `REPL` and `Skill` get a rule too when they are
+ * on the residual list.
+ *
+ * `AskUserQuestion` gets no rule: the `PreToolUse` bridge answers it before the
+ * permission stage. A `path-ruled` file tool gets none either — the `Read(…)`/
+ * `Edit(…)` path rules for `cwd ∪ allowedPaths` are what make it callable, and
+ * only inside the ceiling. Because the input is the residual list, no rule ever
+ * names an identifier a layer-1 deny removed or path-scope still hides.
+ */
+export function claudeCodeAllowNameRules(
+  residual: readonly string[],
+  restored: readonly string[],
+  strength: 'soft' | 'hard',
+): string[] {
+  const restoredSet = new Set(restored);
+  return [
+    ...new Set(
+      residual.filter(
+        (t) =>
+          t !== 'AskUserQuestion' &&
+          (claudeCodeReachClass(t, 'soft') === 'none' ||
+            restoredSet.has(t) ||
+            (strength === 'hard' && CLAUDE_CODE_HARD_NAME_RULE_TOOLS.includes(t))),
+      ),
+    ),
+  ];
 }
 
 /**
@@ -402,7 +698,14 @@ export function buildClaudeCodeToolPolicy(
  * run's denied built-ins on top of the definition's own, as a backstop matching
  * the parent run's shape.
  *
- * When the run denies nothing, `tools` passes through unchanged (minus the
+ * Under path-scope `toolPolicy` is the path-scope residual list
+ * ({@link buildClaudeCodeToolPolicy} with the hidden groups and restored
+ * identifiers), so a definition naming a hidden tool (`Bash` under soft
+ * path-scope) does not get it — an allow-list cannot hand back a tool the run
+ * never held (M06) — unless the parent restored it through `autoApproveTools`,
+ * in which case it is on the residual list and the definition keeps it.
+ *
+ * When the run denies nothing and path-scope is not requested, `tools` passes through unchanged (minus the
  * suppressed harness tools) and `disallowedTools` still carries
  * CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS — a subagent gets the same hard
  * suppression as its parent.
@@ -1394,12 +1697,23 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
   }
 
   private async *runSession(params: RuntimeExecuteParams, run: RunContext): AsyncIterable<UnifiedEvent> {
+    // Path-scope first (M15): the gate strength the run gets AFTER degradation —
+    // `claude_sandbox.enabled` on a host with no OS sandbox resolves `soft` — is
+    // what the tool policy below is judged on, because degradation changes the set
+    // of hidden groups (M18 rule 4).
+    const pathScope = probePathScope('claude-code', params);
+    const pathFields: PathScopeField[] = [
+      ...(params.allowedPaths?.length ? (['allowedPaths'] as const) : []),
+      ...(params.disallowedPaths?.length ? (['disallowedPaths'] as const) : []),
+    ];
+
     // Built-in tool gating (M18) — the pre-dispatch gate. Runs before model
     // resolution and before anything touches the SDK: fail-closed means nothing
     // is dispatched, not that the run is torn down after starting. Delivered as
     // an `error` event, never a throw (M01/M13: the iterator never throws).
     const policyError = checkToolPolicy(this.architecture, params, {
       hookAuthoritative: this.subagentsExclusiveHookAuthoritative,
+      pathScope: pathScope.strength,
     });
     if (policyError) {
       this.forgetRun(run);
@@ -1407,22 +1721,51 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return;
     }
     const { groups: deniedGroups } = resolveDeniedGroups(params);
-    // The EFFECTIVE deny set: the resolved groups plus the adapter-local implied
-    // `orchestration` (A01/M18 L2) — any of `delegation`, `shell`, `file-read`,
-    // `file-write`, `web`, or `subagentsExclusive: true`, takes `Workflow` and
-    // `RemoteTrigger` out with it. Read through `probeToolGating`, the same hook
-    // that reports `impliedBy`, so what the probe says and what the run enforces
-    // cannot disagree. Feeds both the run's policy and, through it, every
-    // subagent definition (`subagentToolPolicy` below). Empty stays empty, so a
-    // run that denies nothing still gets no policy.
-    const effectiveGroups = probeToolGating(this.architecture, deniedGroups, {
+    const gatingOptions = {
       subagentsExclusive: params.subagentsExclusive === true,
-    }).map((r) => r.group);
-    const toolPolicy = buildClaudeCodeToolPolicy(effectiveGroups);
+      pathScope: pathScope.strength,
+      pathFields,
+      ...(params.autoApproveTools !== undefined ? { autoApproveTools: params.autoApproveTools } : {}),
+    };
+    // Layers 2–3 (M15): the groups path-scope hides at the post-degradation
+    // strength — soft: `shell`, `skills`, `orchestration`, `product-files`; hard:
+    // `orchestration`, `product-files` (`shell`/`skills` stay visible at hard
+    // only because `REPL`/`Skill` count as path-ruled until verified; see
+    // CLAUDE_CODE_REACH) — less every group the deny removes, and the identifiers
+    // `autoApproveTools` restores. Hiding is NOT a deny: it fires no implication
+    // and never reaches `disallowedTools`.
+    const hiding = resolvePathScopeHiding(this.architecture, deniedGroups, gatingOptions);
+    const hiddenGroups = hiding.hidden.map((h) => h.group);
+    // The EFFECTIVE (layer-1) deny set: the resolved groups plus the implied
+    // groups, exactly as the probe reports them — `skills` from a `shell` deny,
+    // `orchestration` (A01/M18 L2; any of `delegation`, `shell`, `file-read`,
+    // `file-write`, `web`, or `subagentsExclusive: true`, takes `Workflow` and
+    // `RemoteTrigger` out with it), and `product-files` from a file deny
+    // (`file-read`/`file-write`). Read through `probeToolGating`,
+    // the same hook that reports `impliedBy` and the hidden groups, so what the
+    // probe says and what the run enforces cannot disagree; the hidden groups'
+    // records are kept apart, since a group a deny removes is never also hidden.
+    // Feeds both the run's policy and, through it, every subagent definition
+    // (`subagentToolPolicy` below).
+    const effectiveGroups = probeToolGating(this.architecture, deniedGroups, gatingOptions)
+      .map((r) => r.group)
+      .filter((g) => !hiddenGroups.includes(g));
+    // Under any requested path-scope the residual list is always built, with or
+    // without a deny; with neither, nothing is built (the SDK default catalogue).
+    const toolPolicy = buildClaudeCodeToolPolicy(
+      effectiveGroups,
+      pathScope.requested ? { hiddenGroups, restored: hiding.restored } : undefined,
+    );
     // Background kinds this run cannot start (M17 L2), read off the EFFECTIVE set
     // so the implied `orchestration` counts: `shell` takes 'shell' and 'monitor',
-    // `orchestration` takes 'workflow'. A skip, never a warning.
-    const suppressedTaskTypes = suppressedBackgroundTaskTypes(effectiveGroups);
+    // `orchestration` takes 'workflow'. Path-scope hiding takes the same kinds,
+    // and a restored identifier brings back only the kind it starts (`Bash` →
+    // 'shell', `Monitor` → 'monitor', `Workflow` → 'workflow'). A skip, never a
+    // warning and never a degradation report.
+    const suppressedTaskTypes = suppressedBackgroundTaskTypes(
+      effectiveGroups,
+      pathScope.requested ? { hiddenGroups, restored: hiding.restored } : undefined,
+    );
 
     // Denying reads or writes while the shell stays live is not a filesystem
     // boundary — say so once, and let the run proceed.
@@ -1443,12 +1786,20 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       return;
     }
 
-    // Filesystem path scoping decides this run's permission posture. Under a SOFT
-    // gate (no OS sandbox) we MUST drop `bypassPermissions`: it auto-approves every
-    // visible tool, so `permissions.deny` never fires and confinement is impossible.
-    // Instead switch to a default-deny `dontAsk` mode confined by explicit allow/deny
-    // rules (built in the path-scope block below). Outside path-scope — and under a
-    // HARD OS sandbox, where the kernel enforces — we keep `bypassPermissions`.
+    // Filesystem path scoping decides this run's permission posture (A01 Path-scope).
+    // Under path-scope at EITHER strength we MUST drop `bypassPermissions`: it
+    // auto-approves every visible tool, so `permissions.deny` never fires and
+    // confinement is impossible. Instead switch to a default-deny `dontAsk` mode
+    // whose `permissions.allow` (built in the path-scope block below) carries the
+    // `Read(…)`/`Edit(…)` path rules for `cwd ∪ allowedPaths`, one rule per consumer
+    // MCP server, and one by-name rule per `none`-class or restored identifier on
+    // the residual list (never `AskUserQuestion` — the hook answers it) — at a
+    // confirmed hard gate also `Bash`, `Monitor`, `REPL` and `Skill` — so every
+    // built-in the model sees is callable. A confirmed HARD gate is that same soft
+    // mechanism plus `options.sandbox`, which bounds subprocesses only: the built-in
+    // file tools stay bounded by the permission rules. Outside path-scope we keep
+    // `bypassPermissions` and write no `permissions.allow`.
+    //
     // The subagents THIS run spawned — the only legitimate `SendMessage` targets.
     // Filled on every subagent `task_started` and on every `Agent`/`Task` spawn's
     // `name` (the PreToolUse hook below); read by that hook's outbound predicate.
@@ -1460,9 +1811,6 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const exclusiveAgentTypes =
       params.subagentsExclusive === true ? new Set((params.subagents ?? []).map((s) => s.name)) : null;
 
-    const pathScope = probePathScope('claude-code', params);
-    const softScope = pathScope.requested && pathScope.strength === 'soft';
-
     const options: Options = {
       abortController: run.abortController,
       model: resolvedModel,
@@ -1471,19 +1819,26 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // We deliberately do NOT set permissionMode: 'plan' — it would also block
       // consumer-curated MCP tools, which M18 explicitly does not gate. Tool
       // gating rides `tools`/`disallowedTools` instead (see below). The soft
-      // path-scope `dontAsk` would block them just the same, which is why that
-      // branch pre-approves every consumer server with a `mcp__<name>__*` rule.
-      permissionMode: softScope ? 'dontAsk' : 'bypassPermissions',
-      ...(softScope ? {} : { allowDangerouslySkipPermissions: true }),
+      // path-scope `dontAsk` (either strength) would block them just the same, which
+      // is why that branch pre-approves every consumer server with a
+      // `mcp__<name>__*` rule.
+      permissionMode: pathScope.requested ? 'dontAsk' : 'bypassPermissions',
+      ...(pathScope.requested ? {} : { allowDangerouslySkipPermissions: true }),
       cwd: params.cwd ?? process.cwd(),
       includePartialMessages: true,
     };
 
-    // Built-in tool gating (M18). `toolPolicy` is undefined when nothing is
-    // denied, and `options.tools` is then left unset (the SDK default catalogue).
-    // `options.disallowedTools` is ALWAYS set: the harness scheduling tools are
-    // hard-suppressed on every run, with no config gate (A01/M13 — see
-    // CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS).
+    // Built-in tool gating (M18) and path-scope hiding (M15). `toolPolicy` is
+    // undefined only when nothing is denied AND path-scope is not requested, and
+    // `options.tools` is then left unset (the SDK default catalogue). Under any
+    // path-scope `options.tools` is the residual list: known built-ins minus the
+    // layer-1 denied groups, minus the hidden groups, plus the identifiers
+    // `autoApproveTools` restored — so a confirmed hard gate keeps `Bash` and
+    // drops `Workflow`, the soft gate (and a hard request degraded to soft) drops
+    // `shell`, `skills` and `orchestration`. `options.disallowedTools` is ALWAYS
+    // set and carries only the layer-1 deny plus the hard-suppressed harness
+    // scheduling tools (A01/M13 — see CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS),
+    // never a hidden identifier.
     if (toolPolicy) {
       options.tools = toolPolicy.allow;
     }
@@ -1625,7 +1980,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // Auto-approval. A deny always outranks it: a tool in a denied group stays
     // denied even when the consumer named it here, so denied names are stripped
     // rather than passed through to the SDK's permission allow-list. The
-    // hard-suppressed harness tools are stripped the same way.
+    // hard-suppressed harness tools are stripped the same way. Under soft
+    // path-scope a name here that restored a hidden identifier is also on the
+    // residual `options.tools` and gets its by-name `permissions.allow` rule below.
     if (params.autoApproveTools?.length) {
       const denied = new Set(options.disallowedTools);
       options.allowedTools = params.autoApproveTools.filter((t) => !denied.has(t));
@@ -1637,27 +1994,41 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     }
 
     // Filesystem path scoping (RuntimeExecuteParams.allowedPaths/disallowedPaths).
-    // Soft gate: realise allow-CONFINEMENT bound to `cwd ∪ allowedPaths` (NOT a bare
-    // deny-list) via the default-deny `dontAsk` mode set on `options` above, plus
-    // explicit Read/Edit/Write allow rules for the ceiling and deny rules for
-    // disallowedPaths. A bare deny under `bypassPermissions` was decorative — bypass
-    // auto-approves everything, so the deny never fired and out-of-ceiling reads/writes
-    // (and a Bash-`cat` bypass) leaked. Opt-in `claude_sandbox.enabled` + a host with
-    // bubblewrap/seatbelt flips to OS-syscall enforcement (hard); that branch, below,
-    // is left as-is and keeps `bypassPermissions` since the kernel enforces.
+    // At either strength: realise allow-CONFINEMENT bound to `cwd ∪ allowedPaths`
+    // (NOT a bare deny-list) via the default-deny `dontAsk` mode set on `options`
+    // above, plus explicit `Read(…)`/`Edit(…)` allow rules for the ceiling and deny
+    // rules for disallowedPaths. `Edit(…)` also bounds `Write`, so no rule names
+    // `Write(`. Each absolute path is written `//<abs>/**` (claudeCodePathRule): the
+    // CLI reads a single leading `/` as relative to the settings location (A01 L7).
+    // When a path's realpath differs from the given spelling (a symlinked prefix,
+    // e.g. macOS `/var/…` → `/private/var/…`; for a not-yet-existing path D26 —
+    // realpath of the longest existing ancestor + the rest), the rule is emitted in
+    // BOTH spellings, given first (claudeCodePathRuleSpellings): the deny so the
+    // carve-out cannot be bypassed through the other spelling, the allow so a call
+    // naming the ceiling in either spelling is admitted. A bare deny under `bypassPermissions` was decorative — bypass
+    // auto-approves everything, so the deny never fired and out-of-ceiling
+    // reads/writes (and a Bash-`cat` bypass) leaked. Opt-in `claude_sandbox.enabled`
+    // + a host with bubblewrap/seatbelt (a confirmed hard gate) keeps all of that and
+    // adds `options.sandbox` below, which bounds the run's subprocesses at the OS
+    // syscall level (managed allow-read confinement included); the built-in file
+    // tools stay bounded by the permission rules.
     if (pathScope.requested) {
       // Config-discovery containment: exclude the global `~/.claude` ('user') tier so
       // ambient global settings / on-disk skill discovery cannot re-widen the agent's
-      // reach. Inline skills ride on `options.plugins` and are unaffected.
+      // reach. Inline skills ride on `options.plugins` and are unaffected. The trigger
+      // is a supplied path field (`allowedPaths`/`disallowedPaths`) at either strength,
+      // never `claude_sandbox.enabled` on its own: with no path field no scope is
+      // requested and `settingSources` (like `permissionMode`) stays as it is. This
+      // value is assigned, not merged, so no consumer-side 'user' tier survives it.
       options.settingSources = ['project', 'local'];
 
       if (pathScope.allowed.length) {
         options.additionalDirectories = pathScope.allowed;
       }
 
-      // Soft gate only. Under the hard OS sandbox (below) the kernel enforces, so we
-      // leave that path untouched rather than layering model-visible rules onto it.
-      if (softScope) {
+      // Every path-scoped run, soft and confirmed hard alike: both run `dontAsk`,
+      // so both need the same default-deny allow set and deny rules.
+      {
         // The M18 deny is applied LAST on this shared rule surface and is never
         // re-widened by a path-scope allow rule: a tool in a denied group gets
         // no allow rule generated for it at all. (`options.disallowedTools`
@@ -1666,40 +2037,62 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         // `permissions.allow`/`deny` itself.)
         const deniedGroupSet = new Set(deniedGroups);
         const fsRules = (p: string) =>
-          [
-            ...(deniedGroupSet.has('file-read') ? [] : [`Read(${p}/**)`]),
-            ...(deniedGroupSet.has('file-write') ? [] : [`Edit(${p}/**)`, `Write(${p}/**)`]),
-          ];
+          claudeCodePathRuleSpellings(p, claudeCodePathRealpath).flatMap((s) => [
+            ...(deniedGroupSet.has('file-read') ? [] : [claudeCodePathRule('Read', s)]),
+            ...(deniedGroupSet.has('file-write') ? [] : [claudeCodePathRule('Edit', s)]),
+          ]);
         const ceiling = [params.cwd ?? process.cwd(), ...pathScope.allowed];
-        // Consumer MCP servers stay callable under soft scope (M04/M15): `dontAsk`
+        // Consumer MCP servers stay callable under path-scope (M04/M15): `dontAsk`
         // refuses anything not pre-approved, so each server the consumer passed gets
         // one per-server rule. Only `registeredMcpServers` — never `.mcp.json`,
         // plugin or connector servers, never a server-less `mcp__*`. The rules name
         // no built-in, so an M18 deny is never re-widened by them.
+        // By-name rules (A01): every `none`-class identifier on the residual list,
+        // aliases included (web by name, never a wildcard), plus every identifier
+        // `autoApproveTools` restored; none for `AskUserQuestion`; at a confirmed
+        // hard gate also `Bash`, `Monitor`, `REPL` and `Skill`. Built from the
+        // residual list, so a layer-1 denied or still-hidden identifier gets none.
+        const nameRules = claudeCodeAllowNameRules(
+          toolPolicy?.allow ?? [],
+          hiding.restored,
+          pathScope.strength === 'hard' ? 'hard' : 'soft',
+        );
         const allow = [
           ...ceiling.flatMap(fsRules),
           ...Object.keys(registeredMcpServers).map(claudeCodeMcpAllowRule),
+          ...nameRules,
         ];
         // Deny rules stay complete regardless — a carve-out must still be denied
         // for a group that is otherwise allowed.
-        const deny = pathScope.disallowed.flatMap((p) => [
-          `Read(${p}/**)`,
-          `Edit(${p}/**)`,
-          `Write(${p}/**)`,
-        ]);
+        // `Edit(…)` also bounds `Write`, so no rule names `Write(`.
+        const deny = pathScope.disallowed.flatMap((p) =>
+          claudeCodePathRuleSpellings(p, claudeCodePathRealpath).flatMap((s) => [
+            claudeCodePathRule('Read', s),
+            claudeCodePathRule('Edit', s),
+          ]),
+        );
         options.settings = { permissions: { allow, deny } } as Options['settings'];
       }
 
       const sandbox = getClaudeSandboxConfig(config);
       if (sandbox?.enabled) {
         if (pathScope.strength === 'hard') {
+          // Managed allow-read confinement: the SDK's default read model is
+          // deny-based, so merely allowing the scope would not exclude the rest —
+          // `allowManagedReadPathsOnly` makes `allowRead` (`cwd ∪ allowedPaths` plus
+          // the consumer's own entries) the only readable set for subprocesses.
           options.sandbox = {
             enabled: true,
             filesystem: {
               allowWrite: [...pathScope.allowed, ...(sandbox.filesystem?.allowWrite ?? [])],
               denyWrite: [...pathScope.disallowed, ...(sandbox.filesystem?.denyWrite ?? [])],
               denyRead: [...pathScope.disallowed, ...(sandbox.filesystem?.denyRead ?? [])],
-              ...(sandbox.filesystem?.allowRead ? { allowRead: sandbox.filesystem.allowRead } : {}),
+              allowManagedReadPathsOnly: true,
+              allowRead: [
+                params.cwd ?? process.cwd(),
+                ...pathScope.allowed,
+                ...(sandbox.filesystem?.allowRead ?? []),
+              ],
             },
           } as Options['sandbox'];
         } else {
@@ -1708,7 +2101,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
             message:
               'claude-code: claude_sandbox.enabled was requested but this host has no OS sandbox ' +
               '(bubblewrap on Linux / seatbelt on macOS) — filesystem path scope degraded hard→soft. ' +
-              'The gate is model-visible permission rules only, NOT OS-syscall enforced.',
+              'The gate is model-visible permission rules only, NOT OS-syscall enforced, ' +
+              'and its subprocesses are no longer OS-bounded.',
           };
         }
       }
@@ -1839,7 +2233,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // callback is installed only when the consumer supplies a user-input handler;
     // outside path-scope the run is in `bypassPermissions`, where the SDK does not
     // consult `canUseTool` for a tool the mode auto-approves; and under `dontAsk`
-    // (soft path-scope) the mode refuses before the callback is reached. A gate
+    // (path-scope, either strength) the mode refuses before the callback is reached. A gate
     // there would not fire. The hook runs before the permission stage, in either
     // mode. It carries no matcher, so it sees every tool call, records the `name`
     // of every `Agent`/`Task` spawn (the handle the model is told to address), and
@@ -1872,7 +2266,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                 if (toolName === 'AskUserQuestion' && effectiveUserInputHandler) {
                   // The AskUserQuestion bridge (M01/A01): the hook runs before the
                   // permission stage, so it answers under `bypassPermissions` and under
-                  // `dontAsk` (soft path-scope), where the mode alone would refuse the
+                  // `dontAsk` (path-scope, either strength), where the mode alone would refuse the
                   // tool. The answer returns to the model as the deny reason.
                   const questions = askUserQuestionQuestions(toolInput);
                   const requestId = input.tool_use_id ?? hookToolUseId ?? '';
@@ -2017,11 +2411,15 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // Under `bypassPermissions` the callback is not consulted for a tool the
     // mode auto-approves, and under `dontAsk` the mode refuses first, so a call
     // that does reach it is one neither mode settled. What it answers is a
-    // fail-closed safeguard:
+    // fail-closed safeguard (A01 User input bullet):
     //  - AskUserQuestion reaches it only if the hook did not answer: deny with a
     //    message, enqueue nothing — never a second bridge.
-    //  - any other tool under path-scope: deny. Such a call was not pre-approved by
-    //    the default-deny allow set, and allowing it would re-widen M15's ceiling.
+    //  - any other tool under path-scope: deny, at either strength, for the same
+    //    reason at both: both run `dontAsk` with the same default-deny allow set
+    //    (path rules, MCP server rules, by-name rules), such a call was not
+    //    pre-approved by it, and allowing it would re-widen M15's ceiling. At a
+    //    confirmed hard gate the boundary is the permission rules, with the OS
+    //    sandbox for subprocesses.
     //  - any other tool outside path-scope: allow. Under bypassPermissions only
     //    AskUserQuestion has been measured reaching the callback.
     if (effectiveUserInputHandler) {

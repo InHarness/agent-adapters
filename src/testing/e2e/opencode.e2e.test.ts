@@ -380,7 +380,7 @@ describe.skipIf(!HAS_API_KEY || !HAS_CLI)('opencode-openrouter e2e', () => {
     ).toBeLessThanOrEqual(1);
   }, 120_000);
 
-  it('subagent events carry subagentTaskId on deltas (ordering-based)', async () => {
+  it('subagent events carry subagentTaskId on deltas (ordering-based)', async (ctx) => {
     const adapter = createAdapter('opencode-openrouter');
     const events = await collectE2E(
       adapter.execute({
@@ -396,8 +396,13 @@ describe.skipIf(!HAS_API_KEY || !HAS_CLI)('opencode-openrouter e2e', () => {
       { type: 'subagent_started' }
     >[];
 
-    // Subagent spawning is non-deterministic. Only assert if the model delegated.
-    if (started.length > 0) {
+    // Subagent spawning is non-deterministic. No delegation is a precondition that
+    // did not occur: skip, never pass (M12 outcome rule).
+    if (started.length === 0) {
+      console.warn('[SKIP] opencode subagent events: the model never delegated');
+      ctx.skip();
+    }
+    {
       // The ordering heuristic is allowed to miss deltas (undefined is tolerated),
       // but wrong IDs must never appear.
       assertSubagentTaskIdConsistency(events);

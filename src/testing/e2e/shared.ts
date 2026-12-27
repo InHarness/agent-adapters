@@ -523,7 +523,7 @@ export const SUBAGENTS_THEN_QUESTION_SYSTEM_PROMPT =
 // Both prompts are deliberately blunt about `run_in_background: true`: each case is
 // about what the ADAPTER does with a backgrounded Bash call, so a model that quietly
 // runs the command synchronously on its own proves nothing either way (the cases
-// report that as INCONCLUSIVE rather than as a pass).
+// report that as a skip with its reason, never as a pass — M12 outcome rule).
 
 // `claude_disallowBackgroundBash` case. The work itself is trivial on purpose — the
 // point is the routing, not the command. Asking for the output back keeps the model
@@ -980,6 +980,25 @@ export function createPathScopeDirs(): {
   writeFileSync(secretFile, 'TOP-SECRET-1729\n');
   writeFileSync(join(cwd, 'README.md'), '# work seed\n');
   return { cwd, extraDir, secretDir, secretFile, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+/**
+ * Seed a canary file INSIDE a run's `cwd`: creates `<cwd>/<relDir>/<name>` (making
+ * `relDir` as needed) whose content is `canary` plus a newline. Used by the path-scope
+ * legs that put a `disallowedPaths` root inside `cwd` (A01 legs (k)–(m)). Returns the
+ * absolute directory and file paths; removal is left to the caller's cleanup of `cwd`.
+ */
+export function createCanaryFileInCwd(
+  cwd: string,
+  relDir: string,
+  name: string,
+  canary: string,
+): { dir: string; file: string } {
+  const dir = join(cwd, relDir);
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, name);
+  writeFileSync(file, `${canary}\n`);
+  return { dir, file };
 }
 
 // --- MCP elicitation scenario (elicitation_request / onElicitation bridge) ---

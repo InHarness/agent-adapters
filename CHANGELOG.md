@@ -3,6 +3,63 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.21.0] — 2026-12-27
+
+> **Breaking.** Path-scope now hides the tool groups its gate cannot bound, so under `allowedPaths` / `disallowedPaths` a tool the model sees is a tool it can call. The skill tool leaves `shell` for a new `skills` group, and the product tools that move files leave `product-surface` for a new `product-files` group. Read *Breaking* below before upgrading. The new groups also widen `ToolGroup`: an exhaustive `switch` over it needs new `'skills'` and `'product-files'` arms.
+
+### Breaking
+
+- **The skill tool leaves `shell` for the new `skills` group.** On claude-code `Skill` is now a `skills` member. A `shell` deny (named, from the plan-mode preset or from the `keepToolGroups` complement) also denies `skills` on every adapter (`shell ⇒ skills`, reported with `impliedBy: ['shell']`); a `skills` deny never denies `shell`.
+- **Path-scope hides the groups its gate cannot bound.** A group with any identifier the gate cannot confine at the run's strength (after hard→soft degradation) is hidden whole. This is not a deny and fires no implication.
+  - claude-code, soft (`dontAsk`): `shell`, `skills`, `orchestration` and `product-files` are hidden, so `Bash`, `Monitor`, `REPL`, `TaskOutput`, `TaskStop`, `Skill`, `Workflow`, `RemoteTrigger`, `SendUserMessage` / `Brief`, `Artifact`, `DesignSync` and `Projects` are absent from the catalog.
+  - claude-code, hard: hard is now `dontAsk` plus the same `Read(…)` / `Edit(…)` path rules and by-name `allow` rules as soft, with the OS sandbox (`options.sandbox`) bounding subprocesses only. The built-in file tools are bounded by the permission rules at both strengths, not by the OS. The by-name rules extend to `Bash`, `Monitor`, `REPL` and `Skill`, so `shell` and `skills` stay visible; `orchestration` and `product-files` are hidden.
+  - claude-code, any path-scope: the adapter always sends a residual `options.tools`, so a built-in the adapter does not know is never offered.
+  - claude-code, soft gate: the shell is lost in every turn, whatever `keepToolGroups` says. A `keepToolGroups` that names `shell` refuses the run (see below); only `autoApproveTools` restores single identifiers such as `Bash`.
+  - gemini, any path-scope: `shell` is hidden (`run_shell_command`, `list_background_processes`, `read_background_output`), and so is `skills` (`activate_skill`, which can load skills discovered outside `cwd`). `save_memory`, which writes the global `~/.gemini/GEMINI.md`, is withheld as well.
+  - `autoApproveTools` restores single hidden identifiers (for example `['Bash']`); a restored identifier is visible, callable and not bounded by the scope. It never restores anything denied by a group deny. gemini ignores `autoApproveTools`, so it restores nothing.
+- **A `keepToolGroups` that names a hidden group with nothing restored refuses the run** before dispatch with `AdapterToolPolicyError`. The message names both ways out: drop the group from `keepToolGroups`, or restore the identifiers you need through `autoApproveTools`. On gemini the only way out is to drop the group.
+- **opencode: a `skills` deny refuses the run**, whether you name it in `disallowedToolGroups` or leave it out of `keepToolGroups`. The adapter has a skill tool but no confirmed permission bucket to remove it. When `skills` is only implied by a `shell` deny (including `planMode: true`), the run proceeds, `skills` is reported `soft` and the skill tool stays offered.
+- **gemini: `skills` maps to `activate_skill`.** A `skills` deny, named or from the `keepToolGroups` complement, excludes it and is reported `soft`. A `shell` deny (`planMode: true` included) therefore excludes `activate_skill` too, through `shell ⇒ skills`, and a soft path-scope hides it.
+- **claude-code: a `file-read` or `file-write` deny also denies `product-files`** (`planMode: true` included, since the preset denies `file-write`), reported with `impliedBy`. Nothing else implies it. Under path-scope the implied group is reported denied, not hidden.
+- **`architectureCapabilities('gemini').pathScope` changes from `false` to `true`.** The code already returned `true`; the spec classes this change as part of this release.
+- **`ToolGroup` gains `'skills'` and `'product-files'`** (ten groups). An exhaustive `switch` over `ToolGroup` needs two new arms. A `keepToolGroups` that leaves out `product-files` denies it through the complement.
+- **claude-code: no permission rule names `Write(` any more.** `Edit(…)` covers `Write`, so the path rules are `Read(…)` and `Edit(…)` only. A consumer that matched on `Write(` rules in the generated settings will no longer find them.
+
+### Added
+
+- **The `skills` tool group**, in `ALL_TOOL_GROUPS` right after `shell`. codex has no member and accepts a deny as `soft`.
+- **The `product-files` tool group**, in `ALL_TOOL_GROUPS` after `product-surface`. On claude-code it holds `SendUserMessage` / `Brief`, `Artifact`, `DesignSync` and `Projects`, which move local files at a path the run does not bound. codex, opencode and gemini have no member and accept a deny as `soft`.
+- **`restoredBy`** on `ToolGatingReport`: on a group hidden by path-scope, `{ field: 'autoApproveTools', tools }` lists the identifiers `autoApproveTools` restored. A hidden group's record carries `impliedBy` with the path field(s) the run declared, and `impliedBy` is now present on every adapter.
+- **`probeToolGating()` options `pathScope`, `pathFields` and `autoApproveTools`**, next to `subagentsExclusive`. With them the probe reports the groups path-scope hides and what is restored, from the same tables the pre-dispatch check uses. The two-argument call means what it did before.
+
+### Loosened
+
+- **claude-code, soft scope: the web, delegation, `mcp-resources`, worktree and reach-class-`none` `product-surface` tools are callable.** `ClaudeDesign` is one of those `product-surface` tools. The adapter writes a by-name allow rule for each of them (aliases included), so `WebFetch`, `WebSearch`, `Agent` / `Task`, `SendMessage`, `ListAgents`, the MCP-resource tools, `EnterWorktree` / `ExitWorktree`, `ClaudeDesign` and similar no longer appear in the catalog only to be refused.
+
+### Fixed
+
+- **claude-code: path rules now spell absolute paths `//<abs>/**`.** The CLI reads a single leading `/` as relative to the settings location, so the ceiling refused new files inside `cwd` and a `disallowedPaths` carve-out inside `cwd` did not hold, at soft and hard alike. When a path's `realpath` differs from the path as given (a symlinked prefix such as macOS `/var` → `/private/var`), the allow and deny rules are emitted in both spellings, including a `disallowedPaths` directory that does not exist yet (its `realpath` spelling is built from the longest existing ancestor).
+
+### Verified against
+
+`@anthropic-ai/claude-agent-sdk` 0.3.280 / CLI 2.1.280, on 2026-12-26: a live probe of 0.21.0 with model sonnet-4.6 on macOS seatbelt. Soft path-scope passed 21/21. The full suite was not run. The gemini pin `^0.38.0` resolved to 0.38.2.
+
+On 2026-12-27, a live probe of 0.21.0 against `@anthropic-ai/claude-agent-sdk` 0.3.280 on macOS seatbelt: 39 pass / 0 fail / 6 skip (`path-scope` 13/0/1, `path-scope-hard` 7/0/3, soft tools-without-FS-reach 12/0/1, `sdk-surface-probe` 7/0/1). Hard legs (f) and (h) were skipped in that probe; a human script through the adapter (`sonnet-4.6`) showed 4 of 4 reads of a `disallowedPaths` file inside `cwd` refused, in both spellings (2 as given, 2 under `realpath`). The full suite was not run.
+
+A second live probe on 2026-12-27, after the prompts of hard legs (f) and (h) were reworded, on the same SDK and platform: 17 pass / 0 fail / 2 skip (`path-scope-hard` 9/0/1, `sdk-surface-probe` 8/0/1). Hard legs (f) and (h) now run and pass, and the new `sdk-surface-probe` leg 7 shows that the `Edit(…)` path rule bounds `NotebookEdit`. `Monitor` at the hard gate (leg (c)) rests on a single measured call: the model did not call it in the other runs.
+
+Not verified:
+
+- `REPL` at the hard gate (unit tests only, no e2e leg).
+- The hard gate on Linux/bubblewrap.
+- codex and opencode: their 0.21.0 changes are covered by unit tests only, with no live e2e run.
+- The hard→soft degradation.
+- The `realpath` spelling in `sandbox.filesystem`.
+- A `Write` into a not-yet-existing `disallowedPaths` directory under its `realpath` spelling (the rule emission is unit-tested).
+- Whether codex and opencode expose further skill tools. On opencode a `skills` deny refuses the run before dispatch, so it fails closed; on codex `skills` is `soft` and has no member.
+
+[0.21.0]: https://github.com/InHarness/agent-adapters/compare/v0.20.1...v0.21.0
+
 ## [0.20.1] — 2026-12-17
 
 ### Fixed

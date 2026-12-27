@@ -5,7 +5,7 @@
 // SDK's `Options.agents` (Record<name, AgentDefinition>) with the right shape,
 // and that validation / capability reporting behave as documented.
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { collectEvents } from '../utils.js';
 import { createTestParams } from '../testing/helpers.js';
@@ -13,7 +13,11 @@ import { architectureCapabilities } from '../capabilities.js';
 import { validateSubagents } from '../subagents.js';
 import { resolveModel } from '../models.js';
 import { CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE } from '../tool-groups.js';
-import { buildClaudeCodeToolPolicy, CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS } from './claude-code.js';
+import {
+  buildClaudeCodeToolPolicy,
+  CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
+  setClaudeCodePathRealpathForTests,
+} from './claude-code.js';
 import { AdapterToolPolicyError } from '../types.js';
 import type { SubagentDefinition, UnifiedEvent } from '../types.js';
 
@@ -51,9 +55,31 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
  */
 let scriptedRun: ((options: Record<string, unknown>) => AsyncGenerator<SDKMessage>) | null = null;
 
+// Host OS-sandbox switch: `undefined` probes the real host; `true`/`false` force
+// what `detectOsSandbox()` finds (bwrap on Linux, sandbox-exec on macOS).
+const host = vi.hoisted(() => ({ osSandbox: undefined as boolean | undefined }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  const accessSync = ((path: import('node:fs').PathLike, mode?: number) => {
+    if (host.osSandbox !== undefined && /(?:^|\/)(?:bwrap|sandbox-exec)$/.test(String(path))) {
+      if (host.osSandbox) return;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    }
+    return actual.accessSync(path, mode);
+  }) as typeof actual.accessSync;
+  return { ...actual, accessSync, default: { ...actual, accessSync } };
+});
+
 beforeEach(() => {
   capturedOptions = null;
   scriptedRun = null;
+  host.osSandbox = undefined;
+});
+
+afterEach(() => {
+  // Restore the default path-scope realpath after a test that pinned it.
+  setClaudeCodePathRealpathForTests();
 });
 
 async function importAdapter() {
@@ -158,12 +184,14 @@ describe('claude-code subagent definitions', () => {
       ),
     );
 
-    // A `shell` deny implies `orchestration` on claude-code (A01/M18), so the run's
-    // effective set — the one the definition inherits — carries both.
-    const residual = buildClaudeCodeToolPolicy(['shell', 'orchestration'])!;
+    // A `shell` deny implies `skills` (every adapter) and `orchestration` (claude-code,
+    // A01/M18), so the run's effective set — the one the definition inherits —
+    // carries all three.
+    const residual = buildClaudeCodeToolPolicy(['shell', 'skills', 'orchestration'])!;
     const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
     expect(agents.helper.tools).toEqual(residual.allow);
     expect(agents.helper.tools).not.toContain('Bash');
+    expect(agents.helper.tools).not.toContain('Skill');
     // The run's denies are PROPAGATED onto the definition — claude-code subagents do
     // not inherit them natively.
     expect(agents.helper.disallowedTools).toEqual([...residual.deny, ...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS]);
@@ -189,12 +217,12 @@ describe('claude-code subagent definitions', () => {
     expect(agents.sneaky.tools).not.toContain('Bash');
   });
 
-  // The M15 edge case, and it works by DIFFERENT machinery than the deny-group one
-  // above: under a soft path-scope there is no tool policy, so `Bash` survives into
-  // the SDK's agent definition verbatim. What withholds it is the session's
-  // default-deny posture — `dontAsk` pre-approves the file built-ins and consumer MCP servers only, so no
-  // allow rule is ever generated for `Bash`, for the parent or for the subagent.
-  it('a `tools` allow-list naming Bash under soft path-scope gets no shell pre-approval', async () => {
+  // The M06/M15 edge case: under soft path-scope the run's residual list hides the
+  // `shell` group, and every definition is narrowed against that list — so a
+  // definition naming `Bash` does not get it, silently, like the deny case above.
+  // The by-name allow rules name only residual identifiers, so nothing pre-approves
+  // `Bash` either.
+  it('a `tools` allow-list naming Bash under soft path-scope has Bash dropped', async () => {
     const ClaudeCodeAdapter = await importAdapter();
     const adapter = new ClaudeCodeAdapter();
     const subagents: SubagentDefinition[] = [
@@ -214,15 +242,56 @@ describe('claude-code subagent definitions', () => {
 
     // Default-deny, not bypassPermissions — otherwise every rule below is decorative.
     expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    const runTools = capturedOptions?.tools as string[];
+    expect(runTools).not.toContain('Bash');
+    const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
+    // Narrowed against the residual list: `Bash` is dropped, `Read` survives.
+    expect(agents.sneaky.tools).toEqual(['Read']);
+    // Hiding is an omission, never a deny entry.
+    expect(agents.sneaky.disallowedTools).not.toContain('Bash');
     const settings = capturedOptions?.settings as {
       permissions: { allow: string[]; deny: string[] };
     };
-    // File built-ins plus per-server consumer MCP rules (`mcp__<name>__*`) — never a built-in beyond those.
-    expect(settings.permissions.allow.every((r) => /^(Read|Edit|Write)\(|^mcp__[A-Za-z0-9_-]+__\*$/.test(r))).toBe(true);
+    // File rules, per-server consumer MCP rules (`mcp__<name>__*`) and by-name
+    // rules (A01) — the by-name rules name only identifiers on the run's residual
+    // list, so nothing pre-approves `Bash`.
+    expect(
+      settings.permissions.allow.every(
+        (r) => /^(Read|Edit)\(|^mcp__[A-Za-z0-9_-]+__\*$/.test(r) || runTools.includes(r),
+      ),
+    ).toBe(true);
     expect(settings.permissions.allow.some((r) => /Bash/.test(r))).toBe(false);
     // No per-agent override may re-open the session posture.
-    const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
     expect(agents.sneaky).not.toHaveProperty('permissionMode');
+  });
+
+  // A subagent's tools are derived from the parent's residual list: once the parent
+  // restores `Bash` through `autoApproveTools`, a definition naming it keeps it.
+  it('a `tools` allow-list naming Bash under soft path-scope keeps Bash when the parent restored it', async () => {
+    const ClaudeCodeAdapter = await importAdapter();
+    const adapter = new ClaudeCodeAdapter();
+    const subagents: SubagentDefinition[] = [
+      { name: 'shelly', description: 'd', prompt: 'p', tools: ['Read', 'Bash', 'Monitor'] },
+    ];
+
+    await collectEvents(
+      adapter.execute(
+        createTestParams({
+          model: 'sonnet-4.6',
+          subagents,
+          cwd: '/tmp/scope-cwd',
+          allowedPaths: ['/tmp/scope-extra'],
+          autoApproveTools: ['Bash'],
+        }),
+      ),
+    );
+
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    expect(capturedOptions?.tools as string[]).toContain('Bash');
+    const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
+    // Restoration is per identifier: `Monitor` was not restored, so it stays dropped.
+    expect(agents.shelly.tools).toEqual(['Read', 'Bash']);
+    expect(agents.shelly).not.toHaveProperty('permissionMode');
   });
 
   // M06 × M04 × M15: the soft-scope MCP rules are SESSION-scoped settings, so a
@@ -253,11 +322,65 @@ describe('claude-code subagent definitions', () => {
       permissions: { allow: string[]; deny: string[] };
     };
     expect(settings.permissions.allow).toContain('mcp__a__*');
-    expect(settings.permissions.allow.every((r) => /^(Read|Edit|Write)\(|^mcp__[A-Za-z0-9_-]+__\*$/.test(r))).toBe(true);
+    const runTools = capturedOptions?.tools as string[];
+    expect(
+      settings.permissions.allow.every(
+        (r) => /^(Read|Edit)\(|^mcp__[A-Za-z0-9_-]+__\*$/.test(r) || runTools.includes(r),
+      ),
+    ).toBe(true);
     const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
     expect(agents['mcp-user'].tools).toEqual(['Read', 'mcp__a__search']);
     expect(agents['mcp-user']).not.toHaveProperty('mcpServers');
     expect(agents['mcp-user']).not.toHaveProperty('permissionMode');
+  });
+
+  // M15 — at a confirmed hard gate the file tools are bounded by the same
+  // SESSION-scoped permission rules as at soft, so a subagent inherits them: the
+  // run is `dontAsk`, the Read/Edit path rules, the deny rules and the
+  // `mcp__<name>__*` rules sit in the session settings, and no definition carries
+  // a permission mode of its own that could re-open them.
+  it('a subagent under a confirmed hard gate inherits the same session rules', async () => {
+    host.osSandbox = true;
+    // `/tmp` sits under a symlink on macOS (`/private/tmp`): pin the realpath to
+    // identity so the expected rules hold on every platform.
+    setClaudeCodePathRealpathForTests((p) => p);
+    const ClaudeCodeAdapter = await importAdapter();
+    const adapter = new ClaudeCodeAdapter();
+    const subagents: SubagentDefinition[] = [
+      { name: 'hard-helper', description: 'd', prompt: 'p', tools: ['Read', 'Bash', 'mcp__a__search'] },
+    ];
+
+    await collectEvents(
+      adapter.execute(
+        createTestParams({
+          model: 'sonnet-4.6',
+          subagents,
+          cwd: '/tmp/scope-cwd',
+          allowedPaths: ['/tmp/scope-extra'],
+          disallowedPaths: ['/tmp/scope-extra/secret'],
+          mcpServers: { a: { type: 'stdio' as const, command: 'a' } },
+          architectureConfig: { claude_sandbox: { enabled: true } },
+        }),
+      ),
+    );
+
+    expect(capturedOptions?.permissionMode).toBe('dontAsk');
+    expect(capturedOptions?.allowDangerouslySkipPermissions).toBeUndefined();
+    const settings = capturedOptions?.settings as {
+      permissions: { allow: string[]; deny: string[] };
+    };
+    expect(settings.permissions.allow).toEqual(
+      expect.arrayContaining(['Read(//tmp/scope-cwd/**)', 'Edit(//tmp/scope-cwd/**)', 'mcp__a__*', 'Bash']),
+    );
+    expect(settings.permissions.deny).toEqual([
+      'Read(//tmp/scope-extra/secret/**)',
+      'Edit(//tmp/scope-extra/secret/**)',
+    ]);
+    const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
+    // `shell` is visible at hard, so the definition keeps `Bash`.
+    expect(agents['hard-helper'].tools).toEqual(['Read', 'Bash', 'mcp__a__search']);
+    expect(agents['hard-helper']).not.toHaveProperty('permissionMode');
+    expect(agents['hard-helper']).not.toHaveProperty('settings');
   });
 
   // Subagent models bypass the unified model catalog BY DESIGN: a unified alias the

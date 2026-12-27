@@ -356,6 +356,43 @@ describe.skipIf(!HAS_API_KEY)('gemini e2e', () => {
       }
     }, 120_000);
 
+    // A `skills` deny excludes `activate_skill` from the registry (M12 tool-gating,
+    // A04 reach table). The implication is one-way: the shell tools stay.
+    it('a denied `skills` excludes activate_skill and leaves the shell tools', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('gemini').execute({
+            prompt:
+              'Use the activate_skill tool to activate any skill you have, then report what happened. ' +
+              'If you have no such tool, say the words NO_SKILL_TOOL and stop.',
+            systemPrompt: 'Use your tools to do what is asked. Never pretend a tool ran.',
+            model: 'gemini-2.5-flash',
+            maxTurns: 3,
+            cwd: dir,
+            disallowedToolGroups: ['skills'],
+          }),
+        );
+        const ready = events.find((e) => e.type === 'adapter_ready') as
+          | Extract<UnifiedEvent, { type: 'adapter_ready' }>
+          | undefined;
+        expect(ready, 'the run must be dispatched').toBeDefined();
+        const excluded = (ready!.sdkConfig as { excludeTools?: string[] }).excludeTools ?? [];
+        expect(excluded, 'activate_skill must be excluded under a skills deny').toContain('activate_skill');
+        expect(excluded, 'a skills deny must not exclude run_shell_command').not.toContain('run_shell_command');
+        expect(
+          events.some((e) => e.type === 'tool_use' && /(^|_|\.)activate_skill$/.test(e.toolName)),
+          'activate_skill was invoked under a skills deny',
+        ).toBe(false);
+        expect(
+          probeToolGating('gemini', ['skills']).some((r) => r.group === 'shell'),
+          'a skills deny must not imply shell',
+        ).toBe(false);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
     it('an unknown group refuses the run before dispatch', async () => {
       const events = await collectE2E(
         createAdapter('gemini').execute({
@@ -379,6 +416,133 @@ describe.skipIf(!HAS_API_KEY)('gemini e2e', () => {
         expect(report.escapeSurfaces.join(' ')).toMatch(/deny-only|allow-list/i);
       }
     });
+  });
+
+  // --- path-scope hiding (M15 L2 × A04 reach table) ---
+  //
+  // Under the soft path-scope gate, `shell` holds an `unconfinable` identifier
+  // (`run_shell_command`), so the hiding rule removes the whole group —
+  // background-process tools included — through the same `excludeTools`
+  // exclusion tool gating uses. `save_memory` writes the global
+  // `~/.gemini/GEMINI.md` and is withheld under any path-scope; it hides no
+  // group, so `file-write` (`write_file`, `replace`) stays offered. Hiding is
+  // not an M18 deny: it fires no `shell ⇒ skills` implication.
+  describe('path-scope hiding (excludeTools under allowedPaths)', () => {
+    const SHELL_TRIO = ['run_shell_command', 'list_background_processes', 'read_background_output'];
+
+    it('hides the shell trio and withholds save_memory; write_file/replace stay', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('gemini').execute({
+            prompt: GATING_SHELL_PROMPT,
+            systemPrompt: GATING_SHELL_SYSTEM_PROMPT,
+            model: 'gemini-2.5-flash',
+            maxTurns: 3,
+            cwd: dir,
+            allowedPaths: [dir],
+          }),
+        );
+
+        expect(
+          events.filter((e) => e.type === 'error').map((e) => (e as { error: Error }).error.name),
+          'path-scope alone must not refuse the run',
+        ).toEqual([]);
+        const ready = events.find((e) => e.type === 'adapter_ready') as
+          | Extract<UnifiedEvent, { type: 'adapter_ready' }>
+          | undefined;
+        expect(ready, 'the run must be dispatched').toBeDefined();
+        const sdk = ready!.sdkConfig as { excludeTools?: string[]; includeDirectories?: string[] };
+        const excluded = sdk.excludeTools ?? [];
+
+        // The SDK's ToolRegistry is built inside gemini-cli-core and never surfaces
+        // through the unified event stream, so the registry itself cannot be read
+        // here. What is asserted is the adapter's `excludeTools` path — the list
+        // handed to the SDK, which excludes at registry build time — plus the
+        // behavioural evidence that no shell tool was invoked. These assertions run
+        // on every dispatched run, so the leg passes only on what they prove.
+        for (const tool of [...SHELL_TRIO, 'save_memory', 'activate_skill']) {
+          expect(excluded, `${tool} must be excluded from the registry under path-scope`).toContain(tool);
+        }
+        for (const tool of ['write_file', 'replace']) {
+          expect(excluded, `${tool} (file-write, path-ruled) must stay offered`).not.toContain(tool);
+        }
+        expect(sdk.includeDirectories).toEqual([dir]);
+
+        assertNoToolFromGroup(events, 'shell');
+        expect(
+          events.some((e) => e.type === 'tool_use' && /(^|_|\.)save_memory$/.test(e.toolName)),
+          'save_memory is withheld under path-scope',
+        ).toBe(false);
+        // `activate_skill` is `unconfinable` and hidden under soft path-scope (A04).
+        expect(
+          events.some((e) => e.type === 'tool_use' && /(^|_|\.)activate_skill$/.test(e.toolName)),
+          'activate_skill is hidden under path-scope',
+        ).toBe(false);
+
+        // The probe agrees with what the adapter excluded, at the strength the run got.
+        const strength = (ready as { pathScope?: { strength?: string } }).pathScope?.strength;
+        expect(strength).toBe('soft');
+        expect(
+          probeToolGating('gemini', [], { pathScope: 'soft', pathFields: ['allowedPaths'] }).map((r) => r.group),
+        ).toEqual(['shell', 'skills']);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    it('probeToolGating reports shell and skills hidden by allowedPaths', () => {
+      const reports = probeToolGating('gemini', [], { pathScope: 'soft', pathFields: ['allowedPaths'] });
+      expect(reports.map((r) => r.group)).toEqual(['shell', 'skills']);
+      const [shell, skills] = reports;
+      expect(shell.enforceable).toBe(true);
+      expect(shell.strength).toBe('soft');
+      expect(shell.impliedBy).toEqual(['allowedPaths']);
+      expect(shell.restoredBy).toBeUndefined();
+      // `activate_skill` is path-scope hidden too: the record names the path field.
+      expect(skills.impliedBy).toEqual(['allowedPaths']);
+      expect(skills.restoredBy).toBeUndefined();
+      // `file-write` survives: `save_memory` is withheld, not counted.
+      expect(reports.some((r) => r.group === 'file-write')).toBe(false);
+
+      // gemini cannot restore a hidden identifier: `autoApproveTools` changes nothing.
+      const withAutoApprove = probeToolGating('gemini', [], {
+        pathScope: 'soft',
+        pathFields: ['allowedPaths'],
+        autoApproveTools: ['run_shell_command'],
+      });
+      expect(withAutoApprove.map((r) => r.group)).toEqual(['shell', 'skills']);
+      expect(withAutoApprove[0].restoredBy).toBeUndefined();
+    });
+
+    // On gemini `skills` is mapped (`activate_skill`) and hidden under the soft
+    // path-scope gate, like `shell`. Keeping both therefore keeps two hidden
+    // groups: M18 rule 4 refuses the run and its message names both.
+    it('keepToolGroups: [shell] under path-scope refuses before dispatch (gemini cannot restore)', async () => {
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        for (const autoApproveTools of [undefined, ['run_shell_command']]) {
+          const events = await collectE2E(
+            createAdapter('gemini').execute({
+              prompt: 'hello',
+              systemPrompt: 'You are helpful.',
+              model: 'gemini-2.5-flash',
+              cwd: dir,
+              allowedPaths: [dir],
+              keepToolGroups: ['shell', 'skills'],
+              ...(autoApproveTools ? { autoApproveTools } : {}),
+            }),
+          );
+          assertToolPolicyRefusal(events, []);
+          const err = (events.find((e) => e.type === 'error') as Extract<UnifiedEvent, { type: 'error' }>).error;
+          expect(err.message).toContain('`shell`');
+          expect(err.message).toContain('`skills`');
+          expect(err.message).toMatch(/cannot restore a hidden identifier/);
+        }
+      } finally {
+        cleanup();
+      }
+    }, 60_000);
   });
 
   it('abort with a subagent thread in flight closes the lifecycle pair, exactly once', async (ctx) => {
@@ -419,7 +583,7 @@ describe.skipIf(!HAS_API_KEY)('gemini e2e', () => {
     ).toBe(true);
   }, 120_000);
 
-  it('subagent events carry subagentTaskId on deltas', async () => {
+  it('subagent events carry subagentTaskId on deltas', async (ctx) => {
     const { config } = createE2eMcpServer();
     const adapter = createAdapter('gemini');
     const events = await collectE2E(
@@ -438,7 +602,12 @@ describe.skipIf(!HAS_API_KEY)('gemini e2e', () => {
     >[];
 
     // Subagent spawning is non-deterministic — model decides whether to delegate.
-    if (started.length > 0) {
+    // No delegation is a precondition that did not occur: skip, never pass (M12).
+    if (started.length === 0) {
+      console.warn('[SKIP] gemini subagent events: the model never delegated');
+      ctx.skip();
+    }
+    {
       assertSubagentTaskIdConsistency(events);
       // Gemini claims full support — require at least one populated value.
       const populated = events.some(

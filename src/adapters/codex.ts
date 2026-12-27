@@ -195,15 +195,18 @@ export class CodexAdapter implements RuntimeAdapter {
     //
     // Codex keeps NO group→identifier table: `file-write` and `web` map onto
     // whole-run ThreadOptions below, and every other group is decided by
-    // `checkToolPolicy` alone. `delegation`, `orchestration`, `product-surface`
-    // and `mcp-resources` have no member at the pin (codex has no subagent
-    // concept and no built-in in those classes), so a deny of any of them is
+    // `checkToolPolicy` alone. `delegation`, `skills`, `orchestration`,
+    // `product-surface`, `product-files` and `mcp-resources` have no member at
+    // the pin (codex has no subagent concept, no skill-invoking tool — skills
+    // reach it as mirrored files only — and no built-in in those classes;
+    // `skills` conditionally on the A02 skills audit), so a deny of any of them is
     // ACCEPTED — the probe reports `soft` with the memberless escape surface —
     // while `shell` / `file-read` in the same request still refuse the whole run.
     // `keepToolGroups` resolves to a deny of every group it does not name, so a
     // keep-list that omits `shell` or `file-read` refuses exactly like a direct
     // deny. L7 pin-bump audit (A02): every `@openai/codex-sdk` bump checks that no
-    // member appeared in those four memberless groups — a new built-in there is
+    // member appeared in the memberless groups — `delegation`, `skills`,
+    // `orchestration`, `product-surface`, `product-files`, `mcp-resources` — a new built-in there is
     // ungated until the mapping names it, and naming it re-decides the group's
     // cell (a member with no primitive refuses the run).
     const policyError = checkToolPolicy('codex', params);
@@ -251,7 +254,9 @@ export class CodexAdapter implements RuntimeAdapter {
     // NARROWEST WINS: the M18 `file-write` deny (or a consumer's explicit
     // 'read-only') beats the default 'workspace-write'. `planMode` is no longer
     // read here at all; it desugars into deny-groups upstream, which is what
-    // `deniedGroups` already carries.
+    // `deniedGroups` already carries. Only a `file-write` deny moves the
+    // posture: a `skills` deny — requested, or implied by `shell` — is
+    // memberless here and leaves `sandboxMode` untouched.
     //
     // 'read-only' is an OS sandbox posture, so it is HARD but COARSE: it blocks
     // writes even from the shell, but reads and the shell itself stay live.
@@ -301,7 +306,8 @@ export class CodexAdapter implements RuntimeAdapter {
 
     // Filesystem path scoping. Codex's OS sandbox is allow-list-only: `allowedPaths`
     // extend the writable roots via `additionalDirectories` (only meaningful under
-    // `workspace-write`; we never widen an existing read-only/plan-mode sandbox).
+    // `workspace-write`; we never widen an existing read-only sandbox, whether a
+    // consumer's or the one a `file-write` deny forces).
     // `disallowedPaths` CANNOT be enforced — there is no deny-list primitive — so we
     // surface it as an expressiveness limitation rather than silently dropping it.
     const pathScope = probePathScope('codex', params);
