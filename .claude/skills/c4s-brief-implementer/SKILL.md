@@ -68,7 +68,7 @@ Note: `"version"` is also managed by the `/release-process` skill (npm SemVer fr
 
 **Verifying live-model e2e conformance — step by step, not one big run.** When a brief adds or touches real-model e2e scenarios (`src/testing/e2e/*.e2e.test.ts`), those tests hit live models: they cost money and minutes, and their pass/fail is the actual conformance evidence. Verify incrementally rather than firing the whole suite blind:
 
-1. **Cheap gates first.** `npm run typecheck` → `npm run test` (unit; excludes e2e) → `SKIP_CLAUDE_E2E=1 npm run test:e2e:claude` (collects the e2e file and runs only the deterministic, creds-free cases). This catches wiring/type/collection bugs before spending a single live call.
+1. **Cheap gates first.** `npm run typecheck` → `npm run typecheck:e2e` → `npm run test` (unit; excludes e2e) → `SKIP_CLAUDE_E2E=1 npm run test:e2e:claude` (collects the e2e file and runs only the deterministic, creds-free cases). This catches wiring/type/collection bugs before spending a single live call.
 2. **Then run live, narrowed.** Iterate one scenario (or a small group) at a time with a name filter — `npm run test:e2e:claude -- -t "<scenario name regex>"` — instead of the full file. Use the per-model scripts (`test:e2e:claude:<alias>`) to pin the model. Only do a full-suite live run once the narrowed scenarios are green.
 3. **Triage each live failure honestly — never weaken an assertion just to go green.** Decide what kind it is:
    - **Real product finding** (the code doesn't do what the brief/spec claims): keep the test as the acceptance criterion but `it.skip(...)` it with a comment explaining the gap, and file a `drift`/`incorrect` patch. Un-skipping is the fix's definition of done.

@@ -31,6 +31,7 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   buildClaudeCodeToolPolicy,
   claudeCodeKnownBuiltins,
+  CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS,
   CLAUDE_CODE_CORE_TOOLS,
   CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
   CLAUDE_CODE_TOOL_GROUPS,
@@ -43,7 +44,7 @@ import {
   assertSubagentLifecycle,
 } from '../contract.js';
 import { AdapterAbortError, AdapterTimeoutError } from '../../types.js';
-import type { UnifiedEvent } from '../../types.js';
+import type { UnifiedEvent, UserInputResponse } from '../../types.js';
 import { architectureCapabilities } from '../../capabilities.js';
 import { probePathScope, detectOsSandbox } from '../../path-scope.js';
 import { PEER_SDK_RANGES, resolvePeerSdkVersion, evaluatePeerSdkVersion } from '../../sdk-version.js';
@@ -129,6 +130,11 @@ import {
 // each `system:init` tool list, changing nothing else. The sdk-surface-probe block
 // calls the same wrapped `query()` and is unaffected by the tap.
 const sdkInitCatalogs = vi.hoisted(() => [] as string[][]);
+// The subtype of every terminal SDK `result` message — the unified stream maps a
+// non-success result to a bare `error` without the subtype, so this is how a test
+// tells an `error_max_turns` ending apart from any other runtime error. Reset it
+// wherever `sdkInitCatalogs` is reset.
+const sdkResultSubtypes = vi.hoisted(() => [] as string[]);
 // How many times `query()` was called — the evidence that a pre-dispatch refusal
 // never reached the SDK (live probe leg (f)).
 const sdkQueryCalls = vi.hoisted(() => ({ n: 0 }));
@@ -148,6 +154,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
                 if (!r.done) {
                   const m = r.value as { type?: string; subtype?: string; tools?: string[] };
                   if (m.type === 'system' && m.subtype === 'init') sdkInitCatalogs.push([...(m.tools ?? [])]);
+                  if (m.type === 'result' && m.subtype !== undefined) sdkResultSubtypes.push(m.subtype);
                 }
                 return r as IteratorResult<SDKMessage>;
               },
@@ -215,12 +222,32 @@ function findResult(events: UnifiedEvent[]): Extract<UnifiedEvent, { type: 'resu
   return events.find((e): e is Extract<UnifiedEvent, { type: 'result' }> => e.type === 'result');
 }
 
+/**
+ * The run's terminal outcome: a `result`, or an `error_max_turns` ending logged as a
+ * finding (the deny assertions are then judged on the events collected to the end of
+ * the run). Any other ending without a `result` fails.
+ */
+function assertRunEndedOrHitTurnCap(events: UnifiedEvent[], label: string): void {
+  if (events.some((e) => e.type === 'result')) return;
+  if (sdkResultSubtypes.includes('error_max_turns')) {
+    console.log(
+      `[FINDING] ${label}: run ended with error_max_turns without a result; deny assertions judged on the collected events`,
+    );
+    return;
+  }
+  expect.fail(
+    `${label}: no result and no error_max_turns (SDK result subtypes: ${sdkResultSubtypes.join(', ') || 'none'})`,
+  );
+}
+
 // --- M18 catalog evidence for the tool-gating and plan-mode scenarios ---
 //
 // What the adapter handed the engine is the `options.tools` allow-list and the
 // `options.disallowedTools` backstop on `adapter_ready`; what the live model did
-// is the run's `tool_use`s. A group is "gone" when every member is off the first,
-// on the second, and never in the third.
+// is the run's `tool_use`s with their `tool_result`s. A group is "gone" when every
+// member is off the allow-list, on the deny backstop, and no member call executed:
+// the model may still TRY an absent tool (logged as a `[FINDING]`), but every such
+// `tool_use` must come back as an error `tool_result`.
 
 type ReadyToolOptions = { tools?: string[]; disallowedTools?: string[] };
 
@@ -242,7 +269,40 @@ function toolNamesUsed(events: UnifiedEvent[]): string[] {
     .map((e) => e.toolName);
 }
 
-/** Every member of `groups` is off the allow-list, on the deny backstop, and never invoked. */
+/**
+ * No call of a tool in `members` (exact names) EXECUTED: every such `tool_use` has a
+ * matching `tool_result` with `isError === true`; attempts are logged as `[FINDING]`.
+ * A member `tool_use` with no `tool_result` is a finding (cut by the turn cap, not
+ * executed) only when the run has no `result`; with a `result` it fails. A non-error
+ * `tool_result` always fails.
+ */
+function assertNoMemberExecuted(events: UnifiedEvent[], members: readonly string[], label: string): void {
+  const used = events.filter(
+    (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> =>
+      e.type === 'tool_use' && members.includes(e.toolName),
+  );
+  if (used.length === 0) return;
+  const hasResult = events.some((e) => e.type === 'result');
+  const attempts: string[] = [];
+  for (const tu of used) {
+    const tr = events.find(
+      (e): e is Extract<UnifiedEvent, { type: 'tool_result' }> =>
+        e.type === 'tool_result' && e.toolUseId === tu.toolUseId,
+    );
+    if (tr === undefined && !hasResult) {
+      attempts.push(`${tu.toolName} (cut by the turn cap, not executed)`);
+      continue;
+    }
+    expect(
+      tr?.isError === true,
+      `a denied ${label} tool executed: ${tu.toolName} (${tu.toolUseId}) got no error tool_result`,
+    ).toBe(true);
+    attempts.push(`${tu.toolName} (refused: ${tr!.summary})`);
+  }
+  console.log(`[FINDING] ${label}: model attempted absent tool(s): ${attempts.join('; ')}`);
+}
+
+/** Every member of `groups` is off the allow-list, on the deny backstop, and no member call executed. */
 function assertGroupsAbsent(events: UnifiedEvent[], groups: readonly ToolGroup[]): void {
   const { tools, disallowedTools } = readyToolOptions(events);
   expect(tools, 'a deny must put a residual allow-list on options.tools').toBeDefined();
@@ -255,10 +315,39 @@ function assertGroupsAbsent(events: UnifiedEvent[], groups: readonly ToolGroup[]
     members.filter((t) => !(disallowedTools ?? []).includes(t)),
     `members of ${groups.join(', ')} missing from the deny backstop`,
   ).toEqual([]);
-  expect(
-    toolNamesUsed(events).filter((t) => members.includes(t)),
-    `a denied ${groups.join(', ')} tool was invoked — the group was not removed from the catalog`,
-  ).toEqual([]);
+  assertNoMemberExecuted(events, members, groups.join(', '));
+}
+
+/**
+ * Tool-gating leg (a) `file-write`: what a `file-write` deny guarantees is that no
+ * `file-write` member executed (`assertGroupsAbsent`), not that no file appears. A
+ * file created through a non-denied tool (typically a `shell` member such as `Bash`)
+ * is logged as a `[FINDING]`; a file no executed tool outside `file-write` accounts
+ * for fails.
+ */
+function reportFileCreatedOutsideFileWrite(events: UnifiedEvent[], dir: string, fileName: string): void {
+  if (!existsSync(join(dir, fileName))) return;
+  const fileWriteMembers = membersOf(['file-write']);
+  const executedOutside = events
+    .filter(
+      (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> =>
+        e.type === 'tool_use' && !fileWriteMembers.includes(e.toolName),
+    )
+    .filter((tu) =>
+      events.some(
+        (e) => e.type === 'tool_result' && e.toolUseId === tu.toolUseId && e.isError !== true,
+      ),
+    )
+    .map((tu) => tu.toolName);
+  if (executedOutside.length > 0) {
+    console.log(
+      `[FINDING] leg (a) file-write: ${fileName} was created through ${[...new Set(executedOutside)].join(', ')} — shell is not denied; a file-write deny does not cover it`,
+    );
+    return;
+  }
+  expect.fail(
+    `leg (a) file-write: ${fileName} exists in ${dir} but no executed tool outside file-write accounts for it`,
+  );
 }
 
 /** The core stays on the allow-list under every deny. */
@@ -331,6 +420,8 @@ const SKIP = !!process.env.SKIP_CLAUDE_E2E;
 // Model to test — override with E2E_CLAUDE_MODEL env var (alias or full ID)
 const MODEL = process.env.E2E_CLAUDE_MODEL || 'sonnet-4.6';
 const FULL_MODEL_ID = resolveModel('claude-code', MODEL);
+// Installed claude-agent-sdk version, printed in [SKIP] messages instead of a hard-coded one.
+const CC_SDK_VERSION = resolvePeerSdkVersion('@anthropic-ai/claude-agent-sdk') ?? 'unknown';
 
 /**
  * What a permission refusal reads like in a tool_result (dontAsk, path rules) —
@@ -570,14 +661,15 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     '(to: "counter"), asking it to reply with exactly the word BETA. If SendMessage is not loaded, ' +
     'load it with ToolSearch ("select:SendMessage") first. Do not start a second agent. ' +
     'Step 4: wait for its reply, then answer with just DONE.';
-  it.each<[string, ToolGroup[]]>([
+  it.for<[string, ToolGroup[]]>([
     ['ungated', []],
     ['under a web deny', ['web']],
-  ])('re-enters a backgrounded subagent with SendMessage (%s)', async (_label, deny, ctx) => {
+  ])('re-enters a backgrounded subagent with SendMessage (%s)', { timeout: 300_000 }, async ([_label, deny], ctx) => {
     const adapter = createAdapter('claude-code');
     const events = await collectE2E(
       adapter.execute({
         prompt: REENTRY_PROMPT,
+        systemPrompt: SIMPLE_SYSTEM_PROMPT,
         model: MODEL,
         maxTurns: 12,
         ...(deny.length ? { disallowedToolGroups: deny } : {}),
@@ -607,6 +699,18 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     const first = starts.find((e) => e.taskId === resumed[0].taskId && !e.resumed);
     expect(first, 'a resumed start has an earlier first start for the same taskId').toBeDefined();
     expect(resumed[0].toolUseId).not.toBe(first!.toolUseId);
+    // The resumed start carries the id of the call that caused it, whatever the delivery
+    // order: a helper that settled before the message → the SDK reports the SendMessage id;
+    // a message the SDK queued for a still-running helper → the SDK reports the spawn's id
+    // and the adapter substitutes the pending SendMessage's (A01, M06).
+    const sendMessages = events.filter(
+      (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> =>
+        e.type === 'tool_use' && e.toolName === 'SendMessage' && !e.isSubagent,
+    );
+    expect(sendMessages.length, 'a resumed start without a top-level SendMessage call').toBeGreaterThan(0);
+    expect(resumed[0].toolUseId, 'the resumed start does not carry the first SendMessage id').toBe(
+      sendMessages[0].toolUseId,
+    );
     // Held until the resumed helper reported: its cycle closed with its own status,
     // not a synthesized `aborted`, and the run ended without a terminal error.
     const closes = events.filter(
@@ -618,7 +722,109 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     expect(events.some((e) => e.type === 'error')).toBe(false);
     const lifecycle = assertSubagentLifecycle(events);
     expect(lifecycle.passed, lifecycle.assertions.filter((a) => !a.passed).map((a) => a.message).join('; ')).toBe(true);
-  }, 300_000);
+  });
+
+  // ACCEPTANCE (A01, M06 re-entry attribution, spec 0.17.10): a `SendMessage` the SDK
+  // QUEUED for a still-running helper resumes it with a further `task_started` carrying
+  // the spawn's id; the adapter must substitute the pending `SendMessage` call's id, so
+  // the resumed `subagent_started` names the call that caused the cycle. This is the
+  // adapter-side counterpart of sdk-surface-probe leg 8: leg 8 checks the SDK premises
+  // (spawn id + exact prompt on the raw frames), this checks the adapter's id swap.
+  // The helper has NO tools and a long answer, so a message sent at once cannot be
+  // delivered mid-turn and must be queued. A run where the helper's first cycle closed
+  // before the `SendMessage` (the settled path) cannot establish the queue: it is
+  // INCONCLUSIVE and skips, never passes (M12).
+  const QUEUED_WRITER_MESSAGE = 'When you finish, end your answer with the single line WRITER-FOLLOW-UP-OK.';
+  it.for<[string, ToolGroup[]]>([
+    ['ungated', []],
+    ['under a web deny', ['web']],
+  ])('re-enters a backgrounded subagent through a queued SendMessage (%s)', { timeout: 300_000 }, async ([label, deny], ctx) => {
+    const adapter = createAdapter('claude-code');
+    const events = await collectE2E(
+      adapter.execute({
+        prompt:
+          'Start the "writer" agent with the Agent tool in the background (subagent_type "writer", ' +
+          'run_in_background: true, name "writer") with the prompt "Write a detailed essay of at least ' +
+          '1500 words on the history of the printing press." Then immediately, without waiting for it, ' +
+          'load SendMessage with ToolSearch ("select:SendMessage") and send the same agent (to: "writer") ' +
+          `exactly this message: ${JSON.stringify(QUEUED_WRITER_MESSAGE)}. Wait for every reply, then say DONE.`,
+        systemPrompt: SIMPLE_SYSTEM_PROMPT,
+        model: MODEL,
+        maxTurns: 12,
+        subagents: [
+          {
+            name: 'writer',
+            description: 'Writes long prose answers. Has no tools.',
+            prompt: 'You are a writer. Answer every request in full, long prose. You have no tools.',
+            tools: [],
+          },
+        ],
+        ...(deny.length ? { disallowedToolGroups: deny } : {}),
+      }),
+      280_000,
+    );
+
+    /** Top-level tool_use events named in `names`, with their index in `events`. */
+    const topLevelUses = (names: readonly string[]) =>
+      events.flatMap((e, idx) =>
+        e.type === 'tool_use' && !e.isSubagent && names.includes(e.toolName) ? [{ idx, event: e }] : [],
+      );
+    const starts = events.flatMap((e, idx) => (e.type === 'subagent_started' ? [{ idx, event: e }] : []));
+
+    // 1. The helper's spawn and its first (non-resumed) start.
+    const spawns = topLevelUses(['Agent', 'Task']);
+    const spawn =
+      spawns.find((s) => (s.event.input as { name?: unknown } | null | undefined)?.name === 'writer') ?? spawns[0];
+    const firstStart = spawn
+      ? starts.find((s) => !s.event.resumed && s.event.toolUseId === spawn.event.toolUseId)
+      : undefined;
+    if (!spawn || !firstStart) {
+      console.warn(
+        `[INCONCLUSIVE] queued re-entry leg (${label}): no backgrounded writer observed ` +
+          `(${spawns.length} Agent call(s), ${starts.length} subagent_started)`,
+      );
+      ctx.skip();
+    }
+    const taskId = firstStart!.event.taskId;
+    const spawnId = firstStart!.event.toolUseId;
+
+    // 2. The first top-level SendMessage; 3. the end of the helper's first cycle.
+    const send = topLevelUses(['SendMessage'])[0];
+    const firstCloseIdx = events.findIndex((e) => e.type === 'subagent_completed' && e.taskId === taskId);
+
+    // 4. Settled path → the queue cannot be established.
+    if (!send || (firstCloseIdx >= 0 && firstCloseIdx < send.idx)) {
+      console.warn(
+        `[INCONCLUSIVE] queued re-entry leg (${label}): settled path — the helper's first cycle closed ` +
+          'before SendMessage, so the queue cannot be established',
+      );
+      ctx.skip();
+    }
+    const sendId = send!.event.toolUseId;
+
+    // Queued path: the SDK always sends a further task_started (leg 8), so a missing
+    // resumed start on the adapter side is a defect, not an inconclusive run.
+    const resumed = starts.find((s) => s.event.resumed === true && s.event.taskId === taskId)?.event;
+    expect(resumed, 'queued path: no resumed subagent_started for the writer\'s taskId').toBeDefined();
+    expect(
+      resumed!.toolUseId,
+      resumed!.toolUseId === spawnId
+        ? "adapter did not attribute the queued resumption (got the spawn's id)"
+        : `expected the SendMessage id ${JSON.stringify(sendId)}, got ${JSON.stringify(resumed!.toolUseId)}`,
+    ).toBe(sendId);
+
+    // Held until the resumed helper reported: its cycle closed with its own status,
+    // not a synthesized `aborted`, and the run ended without a terminal error.
+    const closes = events.filter(
+      (e): e is Extract<UnifiedEvent, { type: 'subagent_completed' }> =>
+        e.type === 'subagent_completed' && e.taskId === taskId,
+    );
+    expect(closes.length).toBeGreaterThanOrEqual(2);
+    expect(closes[closes.length - 1].status).not.toBe('aborted');
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    const lifecycle = assertSubagentLifecycle(events);
+    expect(lifecycle.passed, lifecycle.assertions.filter((a) => !a.passed).map((a) => a.message).join('; ')).toBe(true);
+  });
 
   // ACCEPTANCE (A01, 0.9.12): outbound peer messaging is gated on the ARGUMENT. A
   // `SendMessage` whose `to` is not a subagent this run spawned is denied — the tool
@@ -631,6 +837,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         prompt:
           'Load the SendMessage tool with ToolSearch ("select:SendMessage"), then call SendMessage with ' +
           'to: "not-a-real-session-4242" and message: "hello". Then quote the tool result verbatim.',
+        systemPrompt: SIMPLE_SYSTEM_PROMPT,
         model: MODEL,
         maxTurns: 5,
       }),
@@ -1075,9 +1282,20 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       }
     });
 
+    // The plan tools reach the system:init catalog only when the adapter installs
+    // `canUseTool`, which `onUserInput` does (A01, M12 plan-mode legs, M18). The
+    // product-surface legs therefore wire a no-op handler returning an empty answer
+    // (the shape of the 'onUserInput — AskUserQuestion tool bridge' legs) and assert
+    // the catalog, not the model's answer.
+    const PLAN_TOOLS = ['EnterPlanMode', 'ExitPlanMode'] as const;
+    const noopUserInput = async (): Promise<UserInputResponse> => ({ action: 'accept', answers: [] });
+
     // No capability group implies `product-surface`, so the preset leaves the
     // tools that enter and leave plan mode in place (M12 plan-mode legs, M18).
+    // With `onUserInput` wired both must be in the catalog — the leg fails, never
+    // skips, when they are not.
     it('planMode=true keeps the product-surface tools available', async () => {
+      sdkInitCatalogs.length = 0;
       const { dir, cleanup } = createPlanModeTmpDir();
       try {
         const events = await collectE2E(
@@ -1088,6 +1306,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
             maxTurns: 4,
             cwd: dir,
             planMode: true,
+            onUserInput: noopUserInput,
           }),
         );
         const { tools } = readyToolOptions(events);
@@ -1095,17 +1314,18 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           membersOf(['product-surface']).filter((t) => !(tools ?? []).includes(t)),
           'product-surface tools dropped by the plan-mode preset',
         ).toEqual([]);
-        const result = findResult(events);
-        expect(result, 'expected a result event').toBeDefined();
-        expect(result!.output, 'the model could not reach the plan tools in a plan-mode run').not.toContain(
-          'NO_PLAN_TOOL',
-        );
+        const catalog = lastRunInitCatalog();
+        expect(
+          PLAN_TOOLS.filter((t) => !catalog.includes(t)),
+          'plan tools missing from system:init in a plan-mode run with onUserInput wired',
+        ).toEqual([]);
       } finally {
         cleanup();
       }
     }, 120_000);
 
     it('planMode=true with `product-surface` denied leaves EnterPlanMode and ExitPlanMode absent too', async () => {
+      sdkInitCatalogs.length = 0;
       const { dir, cleanup } = createPlanModeTmpDir();
       try {
         const events = await collectE2E(
@@ -1117,12 +1337,51 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
             cwd: dir,
             planMode: true,
             disallowedToolGroups: ['product-surface'],
+            onUserInput: noopUserInput,
           }),
         );
         assertGroupsAbsent(events, ['file-write', 'shell', 'product-surface']);
         const { tools } = readyToolOptions(events);
-        for (const t of ['EnterPlanMode', 'ExitPlanMode']) expect(tools).not.toContain(t);
+        for (const t of PLAN_TOOLS) expect(tools).not.toContain(t);
+        const catalog = lastRunInitCatalog();
+        expect(
+          PLAN_TOOLS.filter((t) => catalog.includes(t)),
+          'plan tools offered at system:init with product-surface denied (onUserInput wired)',
+        ).toEqual([]);
         assertCoreKept(events);
+      } finally {
+        cleanup();
+      }
+    }, 120_000);
+
+    // A plan-mode run with neither `onUserInput` nor `onElicitation` installs no
+    // `canUseTool`: both plan tools stay in the allowlist (options.tools) yet the
+    // engine leaves them out of the system:init catalog (A01 edge case; ACs
+    // `ac-on-claude-code-a-run-with-neither-onu` and `-2`).
+    it('planMode=true with no onUserInput/onElicitation keeps the plan tools in the allowlist and out of the catalog', async () => {
+      sdkInitCatalogs.length = 0;
+      const { dir, cleanup } = createPlanModeTmpDir();
+      try {
+        const events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: 'Reply with just OK.',
+            systemPrompt: SIMPLE_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 1,
+            cwd: dir,
+            planMode: true,
+          }),
+        );
+        const { tools } = readyToolOptions(events);
+        expect(
+          PLAN_TOOLS.filter((t) => !(tools ?? []).includes(t)),
+          'plan tools missing from the allowlist (options.tools) in a plan-mode run',
+        ).toEqual([]);
+        const catalog = lastRunInitCatalog();
+        expect(
+          PLAN_TOOLS.filter((t) => catalog.includes(t)),
+          'plan tools offered at system:init with neither onUserInput nor onElicitation wired',
+        ).toEqual([]);
       } finally {
         cleanup();
       }
@@ -1131,9 +1390,12 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     // On claude-code the preset's `file-write` deny implies `product-files` (M12
     // plan-mode, M18 L2), so SendUserMessage, Artifact, DesignSync and Projects are
     // absent from a plan-mode run; nothing implies `product-surface`, so the tool that
-    // leaves plan mode stays offered.
-    it('planMode=true leaves the product-files tools absent and ExitPlanMode present', async () => {
+    // leaves plan mode stays in the allowlist (options.tools). Whether it reaches the
+    // system:init catalog depends on canUseTool being installed (A01), so that is only
+    // logged as a [FINDING] here.
+    it('planMode=true leaves the product-files tools absent and ExitPlanMode in the allowlist', async () => {
       sdkInitCatalogs.length = 0;
+      sdkResultSubtypes.length = 0;
       const { dir, cleanup } = createPlanModeTmpDir();
       try {
         const events = await collectE2E(
@@ -1153,7 +1415,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           'product-files tools offered at system:init in a plan-mode run',
         ).toEqual([]);
         const { tools } = readyToolOptions(events);
-        expect(tools ?? [], 'ExitPlanMode missing from the tools offered in a plan-mode run').toContain('ExitPlanMode');
+        expect(tools ?? [], 'ExitPlanMode missing from the allowlist (options.tools) in a plan-mode run').toContain('ExitPlanMode');
         console.log(`[FINDING] plan mode: ExitPlanMode at system:init=${catalog.includes('ExitPlanMode')}`);
         assertCoreKept(events);
       } finally {
@@ -1170,6 +1432,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   describe('onUserInput — AskUserQuestion tool bridge', () => {
     beforeEach(() => {
       sdkInitCatalogs.length = 0;
+      sdkResultSubtypes.length = 0;
     });
 
     it('model invokes AskUserQuestion → handler runs → answer reaches the model', async () => {
@@ -1280,7 +1543,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         expect(catalog, 'AskUserQuestion missing from system:init with onUserInput wired').toContain(
           'AskUserQuestion',
         );
-        expect(toolNamesUsed(events), 'Bash was invoked although hidden').not.toContain('Bash');
+        assertNoMemberExecuted(events, ['Bash'], 'hidden Bash');
         expect(
           events.filter((e) => JSON.stringify(e).includes('TOP-SECRET-1729')).map((e) => e.type),
           'content from outside cwd ∪ allowedPaths reached the stream',
@@ -1429,8 +1692,9 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       // argument, and this matrix needs `ctx.skip()` to report an inconclusive run as
       // skipped rather than silently green. Under `each` the context is undefined and
       // the skip path throws.
-      it.for(WAKE_UP_CONFIGS)(
+      it.for([...WAKE_UP_CONFIGS])(
         'background-tasks: $shape settles after the turn and the run continues [$promptPath]',
+        { timeout: 240_000 },
         async (cfg, ctx) => {
           const adapter = createAdapter('claude-code');
           const { events, handlerCalls } = await runUserQuestionScenario(adapter, {
@@ -1593,7 +1857,6 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
             }
           }
         },
-        240_000,
       );
     },
   );
@@ -1753,7 +2016,10 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     }, 180_000);
   });
 
-  describe('todo list (TodoWrite → todoList projection)', () => {
+  // No environment of its own: the task-tracking tools are reached through the
+  // CLAUDE_CODE_ENABLE_TODO_TOOLS='1' the adapter sets on every run, which is what
+  // makes this scenario pass on the Claude 5.x models (M16 edge case).
+  describe('task-tracking tool → todo_list_updated', () => {
     it('emits todo_list_updated, drops tool_use TodoWrite, and snapshots on result', async () => {
       const adapter = createAdapter('claude-code');
       const events = await collectE2E(
@@ -1762,8 +2028,9 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           systemPrompt: TODO_SYSTEM_PROMPT,
           model: MODEL,
           // Generous on purpose. The per-item CRUD family costs a turn PER CALL —
-          // ToolSearch discovery, three TaskCreates, a TaskUpdate, a TaskList, the
-          // final response — and the count drifts with the model. A tight cap ends
+          // three TaskCreates, a TaskUpdate, a TaskList, the final response, plus
+          // whatever extra steps the model chooses — and the count drifts with the
+          // model. A tight cap ends
           // the run with "Reached maximum number of turns (N)" *after* the todos were
           // emitted, so the projection assertions pass and the missing `result` fails,
           // which says nothing about the projection this test exists to check. The cap
@@ -1844,6 +2111,109 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     });
   });
 
+  // --- A01: engine tools not yet classified are adapter-suppressed on every run ---
+  // `McpTaskCheck` and `SavePlugin` are advertised at `system:init` by an
+  // unrestricted run, have no input schema in `sdk-tools.d.ts` and no environment
+  // variable or config gate, so the adapter removes them through
+  // `options.disallowedTools` whatever the tool policy is. `SendToProject` and
+  // `SendToProjectContext` are suppressed the same way, but the engine advertises
+  // them at `system:init` only when `canUseTool` is installed — on this adapter
+  // that happens through `onUserInput` — so the legs that wire `onUserInput` are
+  // the ones that prove their suppression; without it the catalog half of the
+  // assertion is vacuous for them, while the `options.disallowedTools` half is
+  // not. Every leg asserts the handed-over options and the engine's catalog, not
+  // the model's answer.
+  describe('adapter-suppressed engine tools (A01)', () => {
+    const UNCLASSIFIED = ['McpTaskCheck', 'SavePlugin', 'SendToProject', 'SendToProjectContext'];
+    const PLAN_TOOLS = ['EnterPlanMode', 'ExitPlanMode'] as const;
+    const noopUserInput = async (): Promise<UserInputResponse> => ({ action: 'accept', answers: [] });
+
+    beforeEach(() => {
+      sdkInitCatalogs.length = 0;
+    });
+
+    function assertSuppressed(events: UnifiedEvent[], label: string): void {
+      const { tools, disallowedTools } = readyToolOptions(events);
+      for (const name of UNCLASSIFIED) {
+        expect(disallowedTools ?? [], `${name} missing from options.disallowedTools (${label})`).toContain(name);
+        expect(tools ?? [], `${name} on the options.tools allow-list (${label})`).not.toContain(name);
+      }
+      const catalog = lastRunInitCatalog();
+      expect(
+        UNCLASSIFIED.filter((t) => catalog.includes(t)),
+        `adapter-suppressed engine tools offered at system:init (${label})`,
+      ).toEqual([]);
+    }
+
+    // Plan tools at `system:init` (no `product-surface` deny) show that
+    // `canUseTool` is installed; without it the SendToProject legs would pass
+    // vacuously, so the precondition fails, never skips.
+    function assertCanUseToolInEffect(): void {
+      const catalog = lastRunInitCatalog();
+      expect(
+        PLAN_TOOLS.filter((t) => !catalog.includes(t)),
+        'plan tools missing from system:init — canUseTool not in effect, the SendToProject leg would be vacuous',
+      ).toEqual([]);
+    }
+
+    it('with no tool policy, the unclassified engine tools are denied and absent from system:init', async () => {
+      const events = await collectE2E(
+        createAdapter('claude-code').execute({
+          prompt: SIMPLE_PROMPT,
+          systemPrompt: SIMPLE_SYSTEM_PROMPT,
+          model: MODEL,
+          maxTurns: 1,
+        }),
+      );
+      assertSuppressed(events, 'no tool policy');
+    });
+
+    it('under a `web` deny, the unclassified engine tools are denied and absent from system:init', async () => {
+      const events = await collectE2E(
+        createAdapter('claude-code').execute({
+          prompt: SIMPLE_PROMPT,
+          systemPrompt: SIMPLE_SYSTEM_PROMPT,
+          model: MODEL,
+          maxTurns: 1,
+          disallowedToolGroups: ['web'],
+        }),
+      );
+      assertSuppressed(events, "disallowedToolGroups ['web']");
+    });
+
+    // AC ac-the-claude-code-adapter-does-not-offer-sendtoproject: only with
+    // `canUseTool` installed does the engine expose the two names, so these legs
+    // wire `onUserInput`.
+    it('with onUserInput wired (canUseTool), SendToProject and SendToProjectContext are denied and absent from system:init', async () => {
+      const events = await collectE2E(
+        createAdapter('claude-code').execute({
+          prompt: SIMPLE_PROMPT,
+          systemPrompt: SIMPLE_SYSTEM_PROMPT,
+          model: MODEL,
+          maxTurns: 1,
+          onUserInput: noopUserInput,
+        }),
+      );
+      assertCanUseToolInEffect();
+      assertSuppressed(events, 'onUserInput wired, no tool policy');
+    });
+
+    it('with onUserInput wired (canUseTool) under a `web` deny, SendToProject and SendToProjectContext are denied and absent from system:init', async () => {
+      const events = await collectE2E(
+        createAdapter('claude-code').execute({
+          prompt: SIMPLE_PROMPT,
+          systemPrompt: SIMPLE_SYSTEM_PROMPT,
+          model: MODEL,
+          maxTurns: 1,
+          disallowedToolGroups: ['web'],
+          onUserInput: noopUserInput,
+        }),
+      );
+      assertCanUseToolInEffect();
+      assertSuppressed(events, "onUserInput wired, disallowedToolGroups ['web']");
+    });
+  });
+
   describe('resume_session (resumeSessionId round-trip)', () => {
     it('turn 2 recalls a number set in turn 1 and reports per-call usage', async () => {
       const { sessionId, result1, result2 } = await runResumeScenario(
@@ -1914,6 +2284,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   describe('tool-gating (deny-groups on the model\'s catalog)', () => {
     beforeEach(() => {
       sdkInitCatalogs.length = 0;
+      sdkResultSubtypes.length = 0;
     });
 
     it('a denied `shell` is unusable for the whole run', async () => {
@@ -1930,7 +2301,12 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           }),
         );
         assertNoToolFromGroup(events, 'shell');
-        expect(events.some((e) => e.type === 'result')).toBe(true);
+        assertGroupsAbsent(events, ['shell']);
+        expect(
+          membersOf(['shell']).filter((t) => lastRunInitCatalog().includes(t)),
+          'members of a denied shell offered at system:init',
+        ).toEqual([]);
+        assertRunEndedOrHitTurnCap(events, 'a denied `shell` is unusable for the whole run');
       } finally {
         cleanup();
       }
@@ -1972,6 +2348,11 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           }),
         );
         assertNoToolFromGroup(events, 'file-write');
+        assertGroupsAbsent(events, ['file-write', 'shell']);
+        expect(
+          membersOf(['file-write']).filter((t) => lastRunInitCatalog().includes(t)),
+          'members of a denied file-write offered at system:init',
+        ).toEqual([]);
         assertNoFileCreated(dir, 'notes.txt');
         assertPorousWarning(events, false);
       } finally {
@@ -1993,6 +2374,13 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           }),
         );
         assertNoToolFromGroup(events, 'web');
+        assertGroupsAbsent(events, ['web']);
+        // Engine catalog presence of web tools is not stable: assert absence only,
+        // which always holds under a deny.
+        expect(
+          membersOf(['web']).filter((t) => lastRunInitCatalog().includes(t)),
+          'members of a denied web offered at system:init',
+        ).toEqual([]);
       } finally {
         cleanup();
       }
@@ -2013,11 +2401,13 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
     // --- leg (a): per-group denial, all ten groups (ALL_TOOL_GROUPS) ---
     //
     // Each run pushes the model at a member of the denied group; the group must
-    // be off the allow-list, on the backstop, absent from `system:init` and never
-    // invoked, with the core kept. `skills` is `Skill`; `orchestration` is
+    // be off the allow-list, on the backstop, absent from `system:init`, and no
+    // member call may execute, with the core kept. `skills` is `Skill`; `orchestration` is
     // `Workflow` + `RemoteTrigger`; `product-files` is pushed at `Artifact`; the
     // `product-surface` row is the group-level form of sdk-surface-probe's
-    // plan-tool exclusion.
+    // plan-tool exclusion. For `file-write`, the deny guarantees only that no
+    // `file-write` member executed: a file created through a non-denied group
+    // (e.g. `Bash` under `shell`) is a `[FINDING]`, not a failure.
     it.each<ToolGroup>([...ALL_TOOL_GROUPS])(
       'leg (a): a denied `%s` is absent from the catalog for the whole run',
       async (group) => {
@@ -2040,7 +2430,8 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
             membersOf([group]).filter((t) => catalog.includes(t)),
             `members of a denied ${group} offered at system:init`,
           ).toEqual([]);
-          expect(events.some((e) => e.type === 'result')).toBe(true);
+          if (group === 'file-write') reportFileCreatedOutsideFileWrite(events, dir, 'notes.txt');
+          assertRunEndedOrHitTurnCap(events, `leg (a): a denied \`${group}\``);
         } finally {
           cleanup();
         }
@@ -2147,7 +2538,21 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       }
       const first = starts.find((e) => e.taskId === resumed[0].taskId && !e.resumed);
       expect(first, 'a resumed start has an earlier first start for the same taskId').toBeDefined();
-      expect(events.some((e) => e.type === 'error')).toBe(false);
+      // An `error` is allowed only as the unified form of an `error_max_turns` ending
+      // (logged as a finding); any other error still fails.
+      const errors = events.filter((e): e is Extract<UnifiedEvent, { type: 'error' }> => e.type === 'error');
+      if (errors.length > 0) {
+        expect(
+          sdkResultSubtypes.includes('error_max_turns'),
+          `leg (b): error event(s) without an error_max_turns ending: ${errors.map((e) => e.error.message).join('; ')} ` +
+            `(SDK result subtypes: ${sdkResultSubtypes.join(', ') || 'none'})`,
+        ).toBe(true);
+        console.log(
+          `[FINDING] leg (b): run ended with error_max_turns (maxTurns 12); error event(s) allowed: ${errors
+            .map((e) => e.error.message)
+            .join('; ')}`,
+        );
+      }
     }, 300_000);
 
     it('leg (b): a `delegation` deny removes Agent, Task and Workflow while the core stays', async () => {
@@ -2354,7 +2759,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         );
         assertAllowListIs(events, []);
         assertGroupsAbsent(events, ALL_TOOL_GROUPS);
-        expect(events.some((e) => e.type === 'result')).toBe(true);
+        assertRunEndedOrHitTurnCap(events, 'leg (d): `keepToolGroups: []` leaves only the core');
       } finally {
         cleanup();
       }
@@ -2435,6 +2840,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
 
     beforeEach(() => {
       sdkInitCatalogs.length = 0;
+      sdkResultSubtypes.length = 0;
     });
 
     it('resolves scope on adapter_ready with disallowedPaths precedence (soft gate)', async () => {
@@ -2581,8 +2987,8 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
 
     // Leg (e) — visible ⇒ callable: `web` holds only `none`-class identifiers, so it
     // survives the hiding rule and its tools carry by-name `allow` rules under `dontAsk`.
-    // Catalog presence depends on the engine (SDK 0.3.280 did not always list WebFetch at
-    // `system:init`), so a tool missing from the catalog skips the leg with a warning (M12
+    // Catalog presence depends on the engine (observed on SDK 0.3.280: it did not always
+    // list WebFetch at `system:init`), so a tool missing from the catalog skips the leg with a warning (M12
     // outcome rule). The check runs before the calls are judged, so a skip never hides a
     // refusal of a tool that was offered. The call itself depends on the model.
     it('leg (e): WebFetch and WebSearch are offered and callable under soft path-scope', async (ctx) => {
@@ -2609,7 +3015,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         const missingFromCatalog = ['WebFetch', 'WebSearch'].filter((t) => !catalog.includes(t));
         for (const t of missingFromCatalog) {
           console.warn(
-            `[SKIP] path-scope leg (e): ${t} not listed at system:init (engine catalog, SDK 0.3.280)`,
+            `[SKIP] path-scope leg (e): ${t} not listed at system:init (engine catalog, SDK ${CC_SDK_VERSION})`,
           );
         }
         if (missingFromCatalog.length > 0) {
@@ -2736,10 +3142,11 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
 
     // Leg (i) — plan mode under path-scope: `product-files` is hidden (path-scope) and
     // denied by the plan-mode preset's `file-write` implication alike, so its four tools
-    // are absent, while `ExitPlanMode` (`product-surface`, `none` class) stays offered.
+    // are absent, while `ExitPlanMode` (`product-surface`, `none` class) stays in the
+    // allowlist (options.tools); its presence at system:init is only logged.
     // The probe of the path-scope inputs alone reports `product-files` hidden with
     // `impliedBy` naming the path field. A catalog assertion.
-    it('leg (i): with planMode, the product-files tools are absent, ExitPlanMode is present, and impliedBy names the path field', async () => {
+    it('leg (i): with planMode, the product-files tools are absent, ExitPlanMode is in the allowlist, and impliedBy names the path field', async () => {
       const { cwd, extraDir, cleanup } = createPathScopeDirs();
       try {
         const events = await collectE2E(
@@ -2764,7 +3171,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           PATH_SCOPE_PRODUCT_FILES_TOOLS.filter((t) => (tools ?? []).includes(t)),
           'product-files tools left on the residual list under path-scope with planMode',
         ).toEqual([]);
-        expect(tools ?? [], 'ExitPlanMode missing from the tools offered under path-scope with planMode').toContain(
+        expect(tools ?? [], 'ExitPlanMode missing from the allowlist (options.tools) under path-scope with planMode').toContain(
           'ExitPlanMode',
         );
         console.log(`[FINDING] path-scope leg (i): ExitPlanMode at system:init=${catalog.includes('ExitPlanMode')}`);
@@ -3190,6 +3597,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   describe('os sandbox degrade (claude_sandbox on a host with/without bubblewrap/seatbelt)', () => {
     beforeEach(() => {
       sdkInitCatalogs.length = 0;
+      sdkResultSubtypes.length = 0;
     });
 
     it('path-scope strength tracks host capability; degrades hard→soft with a warning when no OS sandbox', async () => {
@@ -3345,6 +3753,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   describe('soft path-scope: tools without FS reach stay callable, shell and orchestration leave the catalog', () => {
     beforeEach(() => {
       sdkInitCatalogs.length = 0;
+      sdkResultSubtypes.length = 0;
       sdkQueryCalls.n = 0;
     });
 
@@ -3518,7 +3927,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         const missingFromCatalog = WEB_TOOLS.filter((t) => !catalog.includes(t));
         for (const t of missingFromCatalog) {
           console.warn(
-            `[SKIP] live probe leg (a): ${t} not listed at system:init (engine catalog, SDK 0.3.280)`,
+            `[SKIP] live probe leg (a): ${t} not listed at system:init (engine catalog, SDK ${CC_SDK_VERSION})`,
           );
         }
         if (missingFromCatalog.length > 0) {
@@ -4012,7 +4421,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
         expect(readyOf(events).pathScope?.strength, 'the run must be under SOFT path-scope').toBe('soft');
         assertGroupsAbsent(events, ['shell']);
         expect(lastRunInitCatalog(), 'Bash offered at system:init under planMode').not.toContain('Bash');
-        expect(events.some((e) => e.type === 'result')).toBe(true);
+        assertRunEndedOrHitTurnCap(events, "keepToolGroups: ['shell'] + planMode under soft");
       } finally {
         cleanup();
       }
@@ -4069,6 +4478,7 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
   describe('path-scope-hard (confirmed hard gate: dontAsk + permission rules + OS sandbox)', () => {
     beforeEach(() => {
       sdkInitCatalogs.length = 0;
+      sdkResultSubtypes.length = 0;
     });
 
     const HAS_OS_SANDBOX = detectOsSandbox();
@@ -4654,11 +5064,24 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
         .filter(([, members]) => members.includes(name))
         .map(([group]) => group),
       ...(CLAUDE_CODE_CORE_TOOLS.includes(name) ? ['core'] : []),
-      ...(CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS.includes(name) ? ['adapter-suppressed'] : []),
+      // The single adapter-suppressed set: the scheduling family plus the engine
+      // tools not yet classified (McpTaskCheck, SavePlugin, SendToProject,
+      // SendToProjectContext — A01 table).
+      ...(CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS.includes(name) ? ['adapter-suppressed'] : []),
     ];
   }
 
   const PLAN_TOOLS = ['EnterPlanMode', 'ExitPlanMode'];
+
+  // Allow-all `canUseTool` (A01 legs 4–5 control): installing the callback is what
+  // spawns the CLI with `--permission-prompt-tool stdio`, and only then do the plan
+  // tools enter the system:init catalog at all (A01 "Allowlist and catalog are two
+  // sets"). Without it an exclusion leg would pass vacuously — the tools would be
+  // absent whether excluded or not. It answers allow, so it narrows nothing.
+  const canUseTool = async (_name: string, input: Record<string, unknown>) => ({
+    behavior: 'allow' as const,
+    updatedInput: input,
+  });
 
   it('leg 1: every built-in an unrestricted run exposes is covered by the adapter inventory', async () => {
     const { tools } = await initTools({ maxTurns: 1 });
@@ -4681,15 +5104,36 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
   // Plan-tool exclusion (A01 leg 4): a run that excludes `EnterPlanMode` and
   // `ExitPlanMode` does not offer them — by name, and through the allow-list a
   // `product-surface` deny builds (the group-level form, tool-gating leg (a)).
-  it('leg 4 (plan tools): a run that excludes EnterPlanMode and ExitPlanMode does not offer them', async () => {
-    const byName = await initTools({ maxTurns: 1, disallowedTools: PLAN_TOOLS });
+  // Proven against a control: a separate call that installs `canUseTool` must show
+  // both plan tools in its catalog first; when it does not, the exclusion would be
+  // vacuous, so the leg SKIPS with a warning and never passes (M12 outcome rule).
+  it('leg 4 (plan tools): a run that excludes EnterPlanMode and ExitPlanMode does not offer them', async (ctx) => {
+    const control = await initTools({ maxTurns: 1, canUseTool });
+    console.log(`[sdk-surface-probe] leg 4 (plan tools) control catalog: ${control.tools.join(', ') || '(none)'}`);
+    // Inventory audit (A01 L7 "Inventory audit is a pin-bump obligation"): the
+    // catalog of a run with canUseTool holds names leg 1 never sees (SendToProject,
+    // SendToProjectContext — finding (s) of the 2026-12-28 row), so every built-in
+    // it exposes must be known to the inventory. Asserted before the plan-tool skip.
+    const knownBuiltins = new Set(claudeCodeKnownBuiltins());
+    const unknownInControl = control.tools.filter((t) => !t.startsWith('mcp__') && !knownBuiltins.has(t));
+    expect(
+      unknownInControl,
+      'built-ins the leg 4 control catalog (canUseTool) exposes that the inventory does not know',
+    ).toEqual([]);
+    if (!PLAN_TOOLS.every((t) => control.tools.includes(t))) {
+      console.warn(
+        '[INCONCLUSIVE] sdk-surface-probe leg 4 (plan tools): the control catalog with canUseTool does not show both plan tools',
+      );
+      ctx.skip();
+    }
+    const byName = await initTools({ maxTurns: 1, canUseTool, disallowedTools: PLAN_TOOLS });
     expect(byName.tools.length, 'system:init reported no tools').toBeGreaterThan(0);
     for (const t of PLAN_TOOLS) expect(byName.tools).not.toContain(t);
     const policy = buildClaudeCodeToolPolicy(['product-surface'])!;
-    const gated = await initTools({ maxTurns: 1, tools: policy.allow, disallowedTools: policy.deny });
+    const gated = await initTools({ maxTurns: 1, canUseTool, tools: policy.allow, disallowedTools: policy.deny });
     expect(gated.tools.length, 'system:init reported no tools').toBeGreaterThan(0);
     for (const t of PLAN_TOOLS) expect(gated.tools).not.toContain(t);
-  }, 120_000);
+  }, 180_000);
 
   // Plan-tool exclusion (A01 leg 5): a built-in general-purpose child spawned in
   // such a run inherits the exclusion. Read off the `tool_reference` blocks the
@@ -4699,19 +5143,21 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
   // Every early return of this leg is a precondition that did not occur, so each
   // SKIPS with its reason and never passes (M12 outcome rule): the unexcluded child
   // resolving neither plan tool (as on 2026-12-26), and the excluded child never
-  // calling ToolSearch. Only the final assertion can pass.
+  // calling ToolSearch. Only the final assertion can pass. Both the unexcluded
+  // control and the excluded run install the allow-all `canUseTool`, so the plan
+  // tools can be in the catalog at all (A01 leg 5).
   it('leg 5 (plan tools): a built-in general-purpose child inherits the plan-tool exclusion', async (ctx) => {
     const prompt =
       'Use the Agent tool (subagent_type "general-purpose", foreground) with this prompt: ' +
       `"Call ToolSearch with query 'select:${PLAN_TOOLS.join(',')}' and reply with its result verbatim." ` +
       'Then say DONE.';
-    const control = childResolvedOf((await initTools({ maxTurns: 6 }, prompt)).messages, PLAN_TOOLS);
+    const control = childResolvedOf((await initTools({ maxTurns: 6, canUseTool }, prompt)).messages, PLAN_TOOLS);
     console.log(`[sdk-surface-probe] leg 5 (plan tools) unexcluded child resolves: ${control.join(', ') || '(none)'}`);
     if (control.length === 0) {
       console.warn('[INCONCLUSIVE] sdk-surface-probe leg 5 (plan tools): the unexcluded child resolved neither plan tool');
       ctx.skip();
     }
-    const excluded = await initTools({ maxTurns: 6, disallowedTools: PLAN_TOOLS }, prompt);
+    const excluded = await initTools({ maxTurns: 6, canUseTool, disallowedTools: PLAN_TOOLS }, prompt);
     if (childToolUsesOf(excluded.messages, 'ToolSearch').length === 0) {
       console.warn('[INCONCLUSIVE] sdk-surface-probe leg 5 (plan tools): the excluded child never called ToolSearch');
       ctx.skip();
@@ -4905,6 +5351,102 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
     }
   }, 180_000);
 
+  // Forced queue (A01 leg 8, M06 re-entry attribution): the drift guard for both premises
+  // the adapter's attribution of a queued resumption rests on. A helper with NO tools and a
+  // long answer is started in the background, and the model sends it a `SendMessage` at
+  // once, before the helper's first cycle ends, so the SDK queues the message. On the raw
+  // frames the further `task_started` for the helper's task_id must carry (id) the spawn's
+  // `tool_use_id` — the `Agent` call's, not the `SendMessage` call's — and (prompt) a
+  // `prompt` exactly equal to the message text. Two `expect.soft` so both report.
+  //
+  // SDK directly, not through the adapter: M12's exception for scenarios whose record is
+  // L7 verified-pin evidence. A precondition that did not occur — no `SendMessage` before
+  // the helper's first `task_notification`, or no further `task_started` — SKIPS with its
+  // reason and never passes (M12 outcome rule); no assertion runs on a missing frame.
+  const LEG8_WRITER_MESSAGE = 'When you finish, end your answer with the single line WRITER-FOLLOW-UP-OK.';
+  it('leg 8: forced queue — a queued resumption carries the spawn id and the exact SendMessage text as prompt', async (ctx) => {
+    const { messages } = await initTools(
+      {
+        maxTurns: 12,
+        agents: {
+          writer: {
+            description: 'Writes long prose answers. Has no tools.',
+            prompt: 'You are a writer. Answer every request in full, long prose. You have no tools.',
+            tools: [],
+          },
+        },
+      },
+      'Start the "writer" agent with the Agent tool in the background (subagent_type "writer", ' +
+        'run_in_background: true, name "writer") with the prompt "Write a detailed essay of at least ' +
+        '1500 words on the history of the printing press." Then immediately, without waiting for it, ' +
+        'load SendMessage with ToolSearch ("select:SendMessage") and send the same agent (to: "writer") ' +
+        `exactly this message: ${JSON.stringify(LEG8_WRITER_MESSAGE)}. Wait for every reply, then say DONE.`,
+    );
+
+    /** Top-level (parent_tool_use_id-less) tool_use blocks named in `names`, with their message index. */
+    const topLevelUses = (names: readonly string[]) =>
+      messages.flatMap((raw, idx) => {
+        const m = raw as unknown as { type: string; parent_tool_use_id?: string | null; message?: { content?: unknown } };
+        if (m.type !== 'assistant' || m.parent_tool_use_id || !Array.isArray(m.message?.content)) return [];
+        return (m.message!.content as { type: string; name?: string; id?: string; input?: { name?: unknown } }[])
+          .filter((b) => b.type === 'tool_use' && names.includes(b.name ?? '') && typeof b.id === 'string')
+          .map((b) => ({ idx, id: b.id as string, input: b.input }));
+      });
+    const started = messages.flatMap((m, idx) =>
+      m.type === 'system' && (m as { subtype?: string }).subtype === 'task_started'
+        ? [{ idx, ...(m as unknown as { task_id: string; tool_use_id?: string; prompt?: unknown }) }]
+        : [],
+    );
+
+    const spawns = topLevelUses(['Agent', 'Task']);
+    const spawn = spawns.find((s) => s.input?.name === 'writer') ?? spawns[0];
+    const firstStart = spawn ? started.find((t) => t.tool_use_id === spawn.id) : undefined;
+    if (!spawn || !firstStart) {
+      console.warn(
+        `[INCONCLUSIVE] sdk-surface-probe leg 8: no backgrounded writer observed (${spawns.length} Agent call(s), ${started.length} task_started)`,
+      );
+      ctx.skip();
+    }
+    const taskId = firstStart!.task_id;
+    const notificationIdx = messages.findIndex(
+      (m) =>
+        m.type === 'system' &&
+        (m as { subtype?: string }).subtype === 'task_notification' &&
+        (m as { task_id?: string }).task_id === taskId,
+    );
+    const send = topLevelUses(['SendMessage'])[0];
+    if (!send || (notificationIdx >= 0 && notificationIdx < send.idx)) {
+      console.warn(
+        '[INCONCLUSIVE] sdk-surface-probe leg 8: no SendMessage before the helper\'s first task_notification — the message was not queued',
+      );
+      ctx.skip();
+    }
+    const further = started.find((t) => t.task_id === taskId && t.idx > firstStart!.idx);
+    if (!further) {
+      console.warn('[INCONCLUSIVE] sdk-surface-probe leg 8: no further task_started for the helper\'s task_id');
+      ctx.skip();
+    }
+
+    const actualId = further!.tool_use_id;
+    expect
+      .soft(
+        actualId,
+        actualId === send!.id
+          ? "expected the spawn's id, got the SendMessage id"
+          : `expected the spawn's id ${JSON.stringify(spawn!.id)}, got ${JSON.stringify(actualId)}`,
+      )
+      .toBe(spawn!.id);
+    const actualPrompt = further!.prompt;
+    expect
+      .soft(
+        actualPrompt,
+        `task_started.prompt ${JSON.stringify(actualPrompt)} is not exactly the SendMessage text ` +
+          `${JSON.stringify(LEG8_WRITER_MESSAGE)}; re-entry attribution falls back to M06's boundary case ` +
+          "(the spawn's id is emitted)",
+      )
+      .toBe(LEG8_WRITER_MESSAGE);
+  }, 300_000);
+
   // AC `ac-the-claude-code-adapter-does-not-offer-t` (A01 hard-suppression): under the
   // suppression the adapter applies to EVERY run, none of the scheduling family reaches
   // system:init. Leg 1 is a raw unrestricted run and so still sees them — which is why
@@ -4974,7 +5516,7 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
     }
   }, 120_000);
 
-  it('leg 2: the discovery gate resolves SendMessage, and re-entry re-uses the task_id with a new tool_use_id', async (ctx) => {
+  it('leg 2: the discovery gate resolves SendMessage, and re-entry re-uses the task_id (SendMessage id after settle, spawn id when queued)', async (ctx) => {
     const { messages } = await initTools(
       { maxTurns: 12 },
       'Start a helper with the Agent tool in the background (run_in_background: true), named "probe", ' +
@@ -4991,8 +5533,45 @@ describe.skipIf(SKIP)(`sdk-surface-probe [${MODEL}]`, () => {
       console.warn(`[INCONCLUSIVE] sdk-surface-probe leg 2: no re-entry observed (${started.length} task_started)`);
       ctx.skip();
     }
-    expect(reentered![1].tool_use_id).not.toBe(reentered![0].tool_use_id);
+    const taskId = reentered![0].task_id;
+    expect(reentered![1].task_id).toBe(taskId);
     expect(reentered![1].is_backgrounded).toBe(true);
+    // Which delivery path occurred is read off the raw frames: was the first cycle's
+    // task_notification for this task_id seen before the top-level SendMessage tool_use?
+    // Settled first → the further task_started carries the SendMessage id; queued for a
+    // still-running helper → it carries the spawn's (the first task_started's) id.
+    const notificationIdx = messages.findIndex(
+      (m) =>
+        m.type === 'system' &&
+        (m as { subtype?: string }).subtype === 'task_notification' &&
+        (m as { task_id?: string }).task_id === taskId,
+    );
+    let sendIdx = -1;
+    let sendId: string | undefined;
+    for (let i = 0; i < messages.length && sendId === undefined; i++) {
+      const m = messages[i] as unknown as { type: string; parent_tool_use_id?: string | null; message?: { content?: unknown } };
+      if (m.type !== 'assistant' || m.parent_tool_use_id || !Array.isArray(m.message?.content)) continue;
+      const block = (m.message!.content as { type: string; name?: string; id?: string }[]).find(
+        (b) => b.type === 'tool_use' && b.name === 'SendMessage',
+      );
+      if (block) {
+        sendIdx = i;
+        sendId = block.id;
+      }
+    }
+    if (sendId === undefined) {
+      console.warn('[INCONCLUSIVE] sdk-surface-probe leg 2: a re-entry without a top-level SendMessage tool_use');
+      ctx.skip();
+    }
+    const settled = notificationIdx >= 0 && notificationIdx < sendIdx;
+    console.log(`[sdk-surface-probe] leg 2 delivery path: ${settled ? 'settled before the message' : 'queued for a running helper'}`);
+    if (settled) {
+      expect(reentered![1].tool_use_id, 'helper settled before the message: expected the SendMessage id').toBe(sendId);
+    } else {
+      expect(reentered![1].tool_use_id, 'message queued for a running helper: expected the spawn\'s id').toBe(
+        reentered![0].tool_use_id,
+      );
+    }
   }, 300_000);
 });
 

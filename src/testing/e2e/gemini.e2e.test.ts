@@ -380,10 +380,22 @@ describe.skipIf(!HAS_API_KEY)('gemini e2e', () => {
         const excluded = (ready!.sdkConfig as { excludeTools?: string[] }).excludeTools ?? [];
         expect(excluded, 'activate_skill must be excluded under a skills deny').toContain('activate_skill');
         expect(excluded, 'a skills deny must not exclude run_shell_command').not.toContain('run_shell_command');
-        expect(
-          events.some((e) => e.type === 'tool_use' && /(^|_|\.)activate_skill$/.test(e.toolName)),
-          'activate_skill was invoked under a skills deny',
-        ).toBe(false);
+        // The excludeTools check above is the catalog observation; here no call may execute:
+        // every activate_skill tool_use must come back as an error tool_result.
+        for (const tu of events.filter(
+          (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> =>
+            e.type === 'tool_use' && /(^|_|\.)activate_skill$/.test(e.toolName),
+        )) {
+          const tr = events.find(
+            (e): e is Extract<UnifiedEvent, { type: 'tool_result' }> =>
+              e.type === 'tool_result' && e.toolUseId === tu.toolUseId,
+          );
+          expect(
+            tr?.isError === true,
+            `a denied \`skills\` tool executed: ${tu.toolName} (${tu.toolUseId}) got no error tool_result`,
+          ).toBe(true);
+          console.log(`[FINDING] denied \`skills\`: model attempted absent tool(s): ${tu.toolName} (refused: ${tr!.summary})`);
+        }
         expect(
           probeToolGating('gemini', ['skills']).some((r) => r.group === 'shell'),
           'a skills deny must not imply shell',

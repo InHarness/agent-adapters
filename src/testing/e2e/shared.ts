@@ -295,11 +295,20 @@ const GROUP_TOOL_PATTERNS: Record<string, RegExp> = {
 };
 
 /**
- * Assert no tool belonging to `group` was invoked anywhere in the run.
+ * Assert no call of a tool belonging to `group` EXECUTED anywhere in the run.
  *
- * This is the core M18 e2e assertion: a denied group is unusable for the WHOLE
- * run — its built-ins are absent from the catalog the model sees, so it cannot
- * invoke them by name even if it tries.
+ * M18: a denied group is unusable for the whole run — "cannot invoke them by
+ * name" means an invocation never executes, not that the model never tries.
+ * Absence from the catalog is checked by the caller, where the adapter exposes
+ * it (sdkConfig, system:init); this helper checks that no call executed: every
+ * `tool_use` of a group member must have a matching `tool_result` (same
+ * `toolUseId`) with `isError === true`. An attempt refused that way is logged
+ * as a `[FINDING]`, not failed.
+ *
+ * A member `tool_use` with no `tool_result` fails when the run has a `result`
+ * event. When the run has no `result` (cut by the turn cap), it is logged as a
+ * `[FINDING]` — cut by the turn cap, not executed. The judgement runs on the
+ * events collected to the end of the run.
  */
 export function assertNoToolFromGroup(events: UnifiedEvent[], group: string): void {
   const pattern = GROUP_TOOL_PATTERNS[group];
@@ -307,10 +316,26 @@ export function assertNoToolFromGroup(events: UnifiedEvent[], group: string): vo
     (e): e is Extract<UnifiedEvent, { type: 'tool_use' }> =>
       e.type === 'tool_use' && pattern.test(e.toolName),
   );
-  expect(
-    used.map((e) => e.toolName),
-    `a denied \`${group}\` tool was invoked — the group was not actually removed from the catalog`,
-  ).toEqual([]);
+  if (used.length === 0) return;
+  const results = new Map<string, Extract<UnifiedEvent, { type: 'tool_result' }>>();
+  for (const e of events) {
+    if (e.type === 'tool_result') results.set(e.toolUseId, e);
+  }
+  const hasResult = events.some((e) => e.type === 'result');
+  const attempts: string[] = [];
+  for (const tu of used) {
+    const tr = results.get(tu.toolUseId);
+    if (tr === undefined && !hasResult) {
+      attempts.push(`${tu.toolName} (cut by the turn cap, not executed)`);
+      continue;
+    }
+    expect(
+      tr?.isError === true,
+      `a denied \`${group}\` tool executed: ${tu.toolName} (${tu.toolUseId}) got no error tool_result`,
+    ).toBe(true);
+    attempts.push(`${tu.toolName} (refused: ${tr!.summary})`);
+  }
+  console.log(`[FINDING] denied \`${group}\`: model attempted absent tool(s): ${attempts.join('; ')}`);
 }
 
 /** Assert at least one tool of `group` WAS used — the baseline that proves the

@@ -85,6 +85,18 @@ export const CLAUDE_CODE_OPTIONS: ArchOption[] = [
         values: ['adaptive'],
         description: 'Fable 5.1 supports adaptive thinking only (fixed budget not allowed).',
       },
+      'opus-5.6': {
+        values: ['adaptive'],
+        description: 'Opus 5.6 supports adaptive thinking only — always on, cannot be disabled at any effort.',
+      },
+      'sonnet-5.6': {
+        values: ['adaptive'],
+        description: 'Sonnet 5.6 supports adaptive thinking only — always on, cannot be disabled at any effort.',
+      },
+      'opus-5.5': {
+        values: ['adaptive'],
+        description: 'Opus 5.5 supports adaptive thinking only — always on, cannot be disabled at any effort.',
+      },
       'fable-5': {
         values: ['adaptive'],
         description: 'Fable 5 supports adaptive thinking only (fixed budget not allowed).',
@@ -92,10 +104,6 @@ export const CLAUDE_CODE_OPTIONS: ArchOption[] = [
       'sonnet-5': {
         values: ['adaptive'],
         description: 'Sonnet 5 supports adaptive thinking only (fixed budget not allowed).',
-      },
-      'opus-5.5': {
-        values: ['adaptive'],
-        description: 'Opus 5.5 supports adaptive thinking only — always on, cannot be disabled at any effort.',
       },
       'opus-5': {
         values: ['adaptive'],

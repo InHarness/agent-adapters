@@ -15,7 +15,7 @@ import { resolveModel } from '../models.js';
 import { CLAUDE_CODE_SUBAGENTS_EXCLUSIVE_HOOK_AUTHORITATIVE } from '../tool-groups.js';
 import {
   buildClaudeCodeToolPolicy,
-  CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
+  CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS,
   setClaudeCodePathRealpathForTests,
 } from './claude-code.js';
 import { AdapterToolPolicyError } from '../types.js';
@@ -114,7 +114,7 @@ describe('claude-code subagent definitions', () => {
       description: 'Read-only codebase explorer',
       prompt: 'You explore code and report findings.',
       tools: ['Read', 'Grep', 'Glob'],
-      disallowedTools: ['Write', ...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS],
+      disallowedTools: ['Write', ...CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS],
       model: 'sonnet', // passed through verbatim, not re-resolved
       skills: ['my-skill'],
       maxTurns: 5,
@@ -132,12 +132,15 @@ describe('claude-code subagent definitions', () => {
     await collectEvents(adapter.execute(createTestParams({ model: 'sonnet-4.6', subagents })));
 
     const agents = capturedOptions?.agents as Record<string, Record<string, unknown>>;
-    // The run denies nothing, yet the harness scheduling tools are still
-    // suppressed (AC `ac-the-claude-code-adapter-does-not-offer-t`).
+    // The run denies nothing, yet the adapter-suppressed tools (harness scheduling and
+    // the unclassified engine tools McpTaskCheck, SavePlugin, SendToProject,
+    // SendToProjectContext) are still suppressed (AC
+    // `ac-the-claude-code-adapter-does-not-offer-t`, `ac-the-claude-code-adapter-does-not-offe`,
+    // `ac-the-claude-code-adapter-does-not-offer-sendtoproject`).
     expect(agents.minimal).toEqual({
       description: 'd',
       prompt: 'p',
-      disallowedTools: CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
+      disallowedTools: CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS,
     });
     expect(agents.minimal).not.toHaveProperty('tools');
     expect(agents.minimal).not.toHaveProperty('model');
@@ -194,7 +197,7 @@ describe('claude-code subagent definitions', () => {
     expect(agents.helper.tools).not.toContain('Skill');
     // The run's denies are PROPAGATED onto the definition — claude-code subagents do
     // not inherit them natively.
-    expect(agents.helper.disallowedTools).toEqual([...residual.deny, ...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS]);
+    expect(agents.helper.disallowedTools).toEqual([...residual.deny, ...CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS]);
   });
 
   // `tools` narrows, never widens: naming a tool from a denied group does not hand it

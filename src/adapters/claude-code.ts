@@ -188,16 +188,18 @@ const TASK_NON_TODO_INPUT_KEYS = new Set([
  * `BashOutput`/`AgentOutput`/`BashOutputTool`/`AgentOutputTool`→`TaskOutput`,
  * `ListPeers`→`ListAgents`, `Brief`→`SendUserMessage`, and the MCP-resource
  * `…Tool` spellings). Audit this table, and CLAUDE_CODE_CORE_TOOLS /
- * CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS below, on every pin bump — the inventory is maintained by hand, and the unit guard in
+ * CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS / CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS
+ * below, on every pin bump — the inventory is maintained by hand, and the unit guard in
  * claude-code.tool-gating.test.ts fails when the SDK's published tool-input
  * schemas name a tool this inventory does not know.
  *
- * The three lists together are A01's "Tool inventory classification" table:
- * 52 identifiers plus 12 aliases, 64 names — 41 in groups (`shell` 5,
+ * These lists together are A01's "Tool inventory classification" table:
+ * 56 identifiers plus 12 aliases, 68 names — 41 in groups (`shell` 5,
  * `skills` 1, `file-read` 4, `file-write` 6, `web` 2, `delegation` 3, `orchestration` 2,
- * `product-surface` 14, `mcp-resources` 4, counted as identifiers), 7 core and
- * 4 adapter-suppressed. A name in none of them is unknown and is blocked under
- * any deny.
+ * `product-surface` 10, `product-files` 4, `mcp-resources` 4, counted as
+ * identifiers), 7 core and 8 adapter-suppressed (the 4 harness scheduling tools
+ * plus the 4 unclassified engine tools — CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS).
+ * A name in none of them is unknown and is blocked under any deny.
  */
 export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // A background-process inspection tool IS shell — it reads the output of an
@@ -244,7 +246,10 @@ export const CLAUDE_CODE_TOOL_GROUPS: Record<ToolGroup, string[]> = {
   // Tools addressing a human UI, the account or the host product rather than the
   // task: plan-mode transitions, review/feedback/design surfaces, onboarding,
   // notifications and proposals. No capability group implies this one — a
-  // plan-mode run keeps `ExitPlanMode` unless `product-surface` itself is denied.
+  // plan-mode run keeps `EnterPlanMode` and `ExitPlanMode` in the allowlist
+  // (`options.tools`) unless `product-surface` itself is denied. Being in the
+  // allowlist is not being in the catalog: the plan tools reach the
+  // `system:init` catalog only when `canUseTool` is installed (A01).
   'product-surface': [
     'EnterPlanMode',
     'ExitPlanMode',
@@ -306,6 +311,46 @@ export const CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS: string[] = [
   'CronCreate',
   'CronList',
   'CronDelete',
+];
+
+/**
+ * Engine tools the adapter has NOT YET CLASSIFIED — always removed (A01,
+ * "Engine tools the adapter has not yet classified"; AC
+ * `ac-the-claude-code-adapter-does-not-offe` for `McpTaskCheck` / `SavePlugin`,
+ * `ac-the-claude-code-adapter-does-not-offer-sendtoproject` for `SendToProject` /
+ * `SendToProjectContext`). At SDK 0.3.358 the engine advertises `McpTaskCheck`
+ * and `SavePlugin` at `system:init`; CLI 2.1.358 advertises `SendToProject` and
+ * `SendToProjectContext` only when `canUseTool` is installed (the control catalog
+ * of `sdk-surface-probe` leg 4, A01 L7 finding (s)) — on this adapter, any run
+ * with `onUserInput` (or `onElicitation`) wired. None of the four has an input
+ * schema in `sdk-tools.d.ts` 0.3.358, so what any of them reaches is unknown.
+ * They are removed on every run only through `options.disallowedTools`
+ * (subagents included) — there is no environment variable that turns them off
+ * and no config gate to re-enable them, a run with no tool policy included.
+ * Putting any of them into a
+ * group by name would loosen M18's gates (a plugin can bring hooks, skills and
+ * MCP servers; `mcp-resources` does not cover tasks); such a move needs evidence
+ * of what the tool touches. Classification: adapter-suppressed (pending
+ * verification).
+ */
+export const CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS: string[] = [
+  'McpTaskCheck',
+  'SavePlugin',
+  'SendToProject',
+  'SendToProjectContext',
+];
+
+/**
+ * The single adapter-suppressed set (A01 classification table): the harness
+ * scheduling tools plus the unclassified engine tools. Never offered, whatever
+ * is requested — it feeds every `disallowedTools` the adapter sends (run and
+ * subagents), the auto-approval strip, the known-builtins inventory and the
+ * path-scope restore filter. CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS keeps its own,
+ * scheduling-only meaning (paired with `CLAUDE_CODE_DISABLE_CRON`).
+ */
+export const CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS: string[] = [
+  ...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
+  ...CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS,
 ];
 
 /**
@@ -416,12 +461,13 @@ export function setClaudeCodePathRealpathForTests(fn?: ClaudeCodePathRealpath): 
 
 /**
  * The deny list actually sent to the SDK: the run's group deny (if any) plus the
- * hard-suppressed harness tools, deduplicated. The single place the suppression
+ * adapter-suppressed tools (harness scheduling and unclassified engine tools —
+ * CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS), deduplicated. The single place the suppression
  * is unioned in — the run options, every subagent definition and the
  * auto-approval strip all go through it.
  */
 function effectiveDeny(...lists: readonly (readonly string[] | undefined)[]): string[] {
-  return [...new Set([...lists.flatMap((l) => l ?? []), ...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS])];
+  return [...new Set([...lists.flatMap((l) => l ?? []), ...CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS])];
 }
 
 /**
@@ -443,7 +489,7 @@ export const CLAUDE_CODE_CORE_TOOLS: string[] = [
 export function claudeCodeKnownBuiltins(): string[] {
   return [
     ...CLAUDE_CODE_CORE_TOOLS,
-    ...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
+    ...CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS,
     ...Object.values(CLAUDE_CODE_TOOL_GROUPS).flat(),
   ];
 }
@@ -608,9 +654,10 @@ export interface ClaudeCodePathScopePolicy {
  * Returns `undefined` when nothing is denied and path-scope is not requested —
  * the caller then leaves `options.tools` unset (the SDK default catalogue).
  * `options.disallowedTools` is set regardless: it always carries
- * CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS, so an ungated run is identical to the
- * pre-M18 behaviour except for that one field. The suppressed names never appear
- * in `allow`.
+ * CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS (harness scheduling plus unclassified
+ * engine tools), so an ungated run is identical to the pre-M18 behaviour except
+ * for that one field. The suppressed names never appear in `allow`: the residual
+ * is core ∪ groups only.
  */
 export function buildClaudeCodeToolPolicy(
   deniedGroups: readonly ToolGroup[],
@@ -634,7 +681,7 @@ export function buildClaudeCodeToolPolicy(
   // or one the adapter suppresses, is never re-admitted.
   const hiddenNames = new Set([...hidden].flatMap((g) => CLAUDE_CODE_TOOL_GROUPS[g]));
   const restored = pathScope.restored.filter(
-    (t) => hiddenNames.has(t) && !deniedNames.has(t) && !CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS.includes(t),
+    (t) => hiddenNames.has(t) && !deniedNames.has(t) && !CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS.includes(t),
   );
   const allow = [...new Set([...residual, ...restored])].filter((t) =>
     Object.prototype.hasOwnProperty.call(CLAUDE_CODE_REACH, t),
@@ -706,8 +753,8 @@ export function claudeCodeAllowNameRules(
  * in which case it is on the residual list and the definition keeps it.
  *
  * When the run denies nothing and path-scope is not requested, `tools` passes through unchanged (minus the
- * suppressed harness tools) and `disallowedTools` still carries
- * CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS — a subagent gets the same hard
+ * adapter-suppressed tools) and `disallowedTools` still carries
+ * CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS — a subagent gets the same hard
  * suppression as its parent.
  *
  * **The narrowing covers BUILT-INS ONLY — an `mcp__*` name passes through.**
@@ -766,6 +813,74 @@ export function isOwnSubagentAddress(
 }
 
 /**
+ * Re-entry attribution (A01 "Re-entry `toolUseId` attribution"): the ONE `taskId` of
+ * this run that a gate-admitted `SendMessage` `to` names, or `undefined` when it names
+ * none or several. Narrower than `isOwnSubagentAddress`, which decides admission and
+ * stays unchanged: a call this returns `undefined` for is still admitted, just never
+ * recorded as a pending entry.
+ *
+ * 1. an exact `task_id` of this run;
+ * 2. a spawn name that maps to exactly one `taskId` (a name given to several helpers,
+ *    or one whose helper has not sent its `task_started` yet, resolves to none);
+ * 3. a prefix of at least 6 characters matching exactly one `task_id`.
+ */
+export function resolveOwnSubagentTaskId(
+  to: unknown,
+  ownTaskIds: ReadonlySet<string>,
+  ownAgentNames: ReadonlySet<string>,
+  taskIdsBySpawnName: ReadonlyMap<string, ReadonlySet<string>>,
+): string | undefined {
+  if (typeof to !== 'string' || to.length === 0) return undefined;
+  if (ownTaskIds.has(to)) return to;
+  const named = taskIdsBySpawnName.get(to);
+  if (named !== undefined) return named.size === 1 ? [...named][0] : undefined;
+  // A name admitted at spawn whose helper has not started (or never will): it names a
+  // helper, but not yet a `taskId`, so it is not read as a prefix either.
+  if (ownAgentNames.has(to)) return undefined;
+  if (to.length < 6) return undefined;
+  const matches = [...ownTaskIds].filter((id) => id.startsWith(to));
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** A gate-admitted `SendMessage` to one helper, awaiting the cycle it causes. */
+export interface PendingSubagentSend {
+  readonly callId: string;
+  readonly text: string;
+}
+
+/**
+ * Re-entry attribution (A01 "Re-entry `toolUseId` attribution", M06 boundary rule):
+ * the `toolUseId` to EMIT on a resumed `subagent_started`, and the task's pending list
+ * after it. `raw` is the SDK's `task_started.tool_use_id`, `spawnToolUseId` the id of
+ * the task's first `subagent_started`, `pending` its gate-recorded sends in send order.
+ *
+ * - `raw` is a pending entry's `callId` (the helper had settled before the message):
+ *   emit `raw`; drop that entry and every older one.
+ * - `raw` is the spawn id (the SDK queued the message for a running helper): emit the
+ *   `callId` of the OLDEST entry whose `text` is exactly `prompt` (no trimming, no
+ *   whitespace or case normalization); drop it and every older one. No such entry, or
+ *   no string `prompt` → emit the spawn id, list unchanged (M06's not-attributed case).
+ * - any other `raw` (a call never recorded): emit `raw`, list unchanged.
+ *
+ * Only the emitted id changes; callers keep routing on `raw`.
+ */
+export function attributeResumedSubagentToolUseId(
+  raw: string,
+  prompt: unknown,
+  spawnToolUseId: string | undefined,
+  pending: readonly PendingSubagentSend[],
+): { toolUseId: string; pending: readonly PendingSubagentSend[] } {
+  const byCallId = raw ? pending.findIndex((p) => p.callId === raw) : -1;
+  if (byCallId !== -1) return { toolUseId: raw, pending: pending.slice(byCallId + 1) };
+  if (spawnToolUseId !== undefined && raw === spawnToolUseId) {
+    const byText = typeof prompt === 'string' ? pending.findIndex((p) => p.text === prompt) : -1;
+    if (byText === -1) return { toolUseId: spawnToolUseId, pending };
+    return { toolUseId: pending[byText].callId, pending: pending.slice(byText + 1) };
+  }
+  return { toolUseId: raw, pending };
+}
+
+/**
  * The `subagentsExclusive` predicate of the unconditional `PreToolUse` hook (M06/A01):
  * the deny reason for an `Agent`/`Task` call whose `subagent_type` does not name a
  * definition in `subagents` exactly, or `undefined` when the call may proceed. An
@@ -801,6 +916,17 @@ export function subagentsExclusiveDenial(
  * 2^31−1 ms to 1 ms, so the largest usable value is `floor((2^31−1) / 1000)` =
  * 2147483 s (about 24.8 days). Not visible in the SDK's type surface: re-check on
  * every pin bump.
+ *
+ * Re-read 2026-12-28 against CLI 2.1.358 / SDK 0.3.358 (binary
+ * `node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/claude`): the string
+ * `PreToolUse hook timed out (per-hook abort)` is still in the binary, next to the
+ * `tengu_sdk_hook_callback_timeout` event name. The formula itself can no longer be
+ * read: this CLI ships as a Bun `@bytecode` build, so the code is not in the binary
+ * as text, and no form of `timeout * 1000 : 600000` / `6e5` appears. Nothing in the
+ * binary shows the formula changed, so the value stays; the formula is confirmed only
+ * at 2.1.280 and is pending verification at 2.1.358. Facts 1–3 (the `isEnabled` gate,
+ * the `dontAsk` order, `bypassPermissions` consulting `canUseTool`) are pending live
+ * verification at this pin.
  */
 export const ASK_USER_QUESTION_HOOK_TIMEOUT_S = Math.floor((2 ** 31 - 1) / 1000);
 
@@ -957,8 +1083,8 @@ export function todoItemsFromTodoWriteInput(input: Record<string, unknown>): Tod
 /**
  * The keys a task write may carry its status under, most-canonical first.
  *
- * Only `status` is declared by the SDK (`TaskUpdateInput`, `sdk-tools.d.ts:2509`
- * on 0.3.220). The other two are the MODEL's spellings, and they are legitimate
+ * Only `status` is declared by the SDK (`TaskUpdateInput`, `sdk-tools.d.ts:2821`
+ * on 0.3.358). The other two are the MODEL's spellings, and they are legitimate
  * here for one specific reason, which is the invariant this whole gate rests on:
  *
  *   THE MERGE GATE READS THE RAW STREAM INPUT.
@@ -1836,8 +1962,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // `autoApproveTools` restored — so a confirmed hard gate keeps `Bash` and
     // drops `Workflow`, the soft gate (and a hard request degraded to soft) drops
     // `shell`, `skills` and `orchestration`. `options.disallowedTools` is ALWAYS
-    // set and carries only the layer-1 deny plus the hard-suppressed harness
-    // scheduling tools (A01/M13 — see CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS),
+    // set and carries only the layer-1 deny plus the adapter-suppressed tools —
+    // the harness scheduling tools and the unclassified engine tools `McpTaskCheck`,
+    // `SavePlugin`, `SendToProject` and `SendToProjectContext` (A01/M13 — see
+    // CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS),
     // never a hidden identifier.
     if (toolPolicy) {
       options.tools = toolPolicy.allow;
@@ -1927,17 +2055,24 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       (options as Record<string, unknown>).systemPrompt = presetObj;
     }
 
-    // Custom environment variables — set by providers (MiniMax, Ollama, etc.)
-    // Also supports legacy ollama_baseUrl for backward compatibility.
-    // Always built: CLAUDE_CODE_DISABLE_CRON=1 is defence in depth for the
-    // hard-suppressed Cron* tools (A01) and is merged LAST so no `custom_env` /
-    // provider value can switch it off. It is NOT a guarantee on its own: an
-    // `env` block in a loaded settings.json tier is applied by the CLI after
-    // spawn and can override it — `options.disallowedTools` is the real gate.
+    // CLI environment — always built, layered lowest to highest:
+    //   process.env → ollama_baseUrl → CLAUDE_CODE_ENABLE_TODO_TOOLS → custom_env
+    //   → CLAUDE_CODE_DISABLE_CRON.
+    // The two adapter variables sit on opposite sides of `custom_env` on purpose:
+    // - CLAUDE_CODE_ENABLE_TODO_TOOLS=1 (A01 "Task tracking", M16): on the Claude
+    //   5.x models the CLI offers no task-tracking tool without it, so a
+    //   plan-mode turn would degrade to prose-only planning. It goes BELOW
+    //   `custom_env`, so a consumer / provider entry replaces it.
+    // - CLAUDE_CODE_DISABLE_CRON=1: defence in depth for the hard-suppressed
+    //   Cron* tools (A01), merged LAST so no `custom_env` / provider value can
+    //   switch it off. It is NOT a guarantee on its own: an `env` block in a
+    //   loaded settings.json tier is applied by the CLI after spawn and can
+    //   override it — `options.disallowedTools` is the real gate.
     const customEnv = config.custom_env as Record<string, string> | undefined;
     options.env = {
       ...process.env,
       ...(config.ollama_baseUrl ? { ANTHROPIC_BASE_URL: config.ollama_baseUrl as string } : {}),
+      CLAUDE_CODE_ENABLE_TODO_TOOLS: '1',
       ...customEnv,
       CLAUDE_CODE_DISABLE_CRON: '1',
     };
@@ -1980,7 +2115,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     // Auto-approval. A deny always outranks it: a tool in a denied group stays
     // denied even when the consumer named it here, so denied names are stripped
     // rather than passed through to the SDK's permission allow-list. The
-    // hard-suppressed harness tools are stripped the same way. Under soft
+    // adapter-suppressed tools (harness scheduling and the unclassified engine
+    // tools `McpTaskCheck`, `SavePlugin`, `SendToProject`, `SendToProjectContext`)
+    // are stripped the same way. Under soft
     // path-scope a name here that restored a hidden identifier is also on the
     // residual `options.tools` and gets its by-name `permissions.allow` rule below.
     if (params.autoApproveTools?.length) {
@@ -2329,11 +2466,31 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                       },
                     };
                   }
-                  if (typeof toolInput?.name === 'string') ownAgentNames.add(toolInput.name);
+                  if (typeof toolInput?.name === 'string') {
+                    ownAgentNames.add(toolInput.name);
+                    // Re-entry attribution: the name becomes `name → taskId` once the
+                    // first `task_started` carrying this call's id arrives.
+                    const spawnCallId = input.tool_use_id ?? hookToolUseId;
+                    if (spawnCallId) spawnNameByAgentCallId.set(spawnCallId, toolInput.name);
+                  }
                 }
                 if (toolName !== 'SendMessage') return { continue: true };
                 const to = toolInput?.to;
-                if (isOwnSubagentAddress(to, ownTaskIds, ownAgentNames)) return { continue: true };
+                if (isOwnSubagentAddress(to, ownTaskIds, ownAgentNames)) {
+                  // Re-entry attribution: recorded HERE, when the gate admits the call and
+                  // before it runs — a helper whose cycle ends between the call and its
+                  // `tool_result` is resumed before that result arrives. A `to` that names
+                  // no single helper, or a non-string message, is admitted unrecorded.
+                  const message = toolInput?.message;
+                  const sendCallId = input.tool_use_id ?? hookToolUseId;
+                  const target = resolveOwnSubagentTaskId(to, ownTaskIds, ownAgentNames, taskIdsBySpawnName);
+                  if (target !== undefined && typeof message === 'string' && sendCallId) {
+                    const pending = pendingSendsByTaskId.get(target);
+                    if (pending) pending.push({ callId: sendCallId, text: message });
+                    else pendingSendsByTaskId.set(target, [{ callId: sendCallId, text: message }]);
+                  }
+                  return { continue: true };
+                }
                 return {
                   continue: true,
                   hookSpecificOutput: {
@@ -2422,6 +2579,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     //    sandbox for subprocesses.
     //  - any other tool outside path-scope: allow. Under bypassPermissions only
     //    AskUserQuestion has been measured reaching the callback.
+    // EnterPlanMode and ExitPlanMode share AskUserQuestion's catalog gate: in
+    // the allowlist (`options.tools`) they enter the catalog only while this
+    // callback is installed. The adapter does not install it for plan mode —
+    // that would also put AskUserQuestion in the catalog with no handler behind
+    // it, and a submitted plan would have nowhere to go (A01).
     if (effectiveUserInputHandler) {
       options.canUseTool = (async (toolName: string, input: Record<string, unknown>) => {
         if (toolName === 'AskUserQuestion') {
@@ -2515,6 +2677,41 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     const staleNotificationOwed = new Map<string, string>();
     /** The `tool_use_id` of each subagent's currently reported cycle. */
     const cycleToolUseIdById = new Map<string, string>();
+    // Re-entry `toolUseId` attribution (A01, M06). A resumption the SDK queued for a
+    // still-running helper reports the SPAWN's `tool_use_id`, not the `SendMessage`
+    // that caused it; these four maps let the emitted `subagent_started.toolUseId`
+    // name that call instead. Internal routing keeps reading the raw SDK id. All four
+    // are written by the `PreToolUse` gate (declared above, invoked only once `query()`
+    // runs) and cleared in the run's final `finally`.
+    /**
+     * `taskId → toolUseId` of the FIRST `subagent_started` for that task — the spawn
+     * id. Kept apart from `cycleToolUseIdById`, which every cycle overwrites.
+     */
+    const spawnToolUseIdByTaskId = new Map<string, string>();
+    /** Gate-admitted `Agent`/`Task` call id → the `name` it gave the helper. */
+    const spawnNameByAgentCallId = new Map<string, string>();
+    /**
+     * Spawn name → the `taskId`s it was given to (on each helper's first
+     * `task_started`). A name mapping to more than one `taskId` resolves to none.
+     */
+    const taskIdsBySpawnName = new Map<string, Set<string>>();
+    /** `taskId → gate-admitted SendMessage calls to it`, in send order. */
+    const pendingSendsByTaskId = new Map<string, Array<{ callId: string; text: string }>>();
+    /**
+     * Drop the pending entry whose `callId` is `callId`, wherever it is (A01: a send
+     * ending in an errored `tool_result` is removed on that result). Other entries,
+     * older ones included, stay. No entry with that id → nothing changes.
+     */
+    const removePendingSend = (callId: string): void => {
+      if (!callId) return;
+      for (const [taskId, pending] of pendingSendsByTaskId) {
+        const at = pending.findIndex((p) => p.callId === callId);
+        if (at === -1) continue;
+        pending.splice(at, 1);
+        if (pending.length === 0) pendingSendsByTaskId.delete(taskId);
+        return;
+      }
+    };
     /**
      * Whether this run has already reported an unrecognized SDK task status. The M06
      * drift signal is at most ONE `warning` per run, however many unknown statuses
@@ -3320,6 +3517,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                   // (it also carries `native`), and the spec states the obligation for
                   // the unified `tool_result` event only.
                   const bridged = bridgeAnsweredToolUseIds.delete(block.toolUseId);
+                  // Re-entry attribution: a SendMessage that ended in an errored
+                  // tool_result (a refusal later than the gate, e.g. the permission
+                  // stage, included) caused no cycle, so its pending entry goes — a
+                  // resumption arriving after this result never carries its id.
+                  if (block.isError === true) removePendingSend(block.toolUseId);
                   yield {
                     type: 'tool_result',
                     toolUseId: block.toolUseId,
@@ -3365,9 +3567,12 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                 break;
               }
               // Re-entry: the model continued a backgrounded subagent with
-              // `SendMessage`. The SDK re-uses the `task_id` and sets `tool_use_id`
-              // to the SendMessage call; `task_started` carries no marker of its own,
-              // so `resumed` is derived from "this id has been seen before".
+              // `SendMessage`. The SDK re-uses the `task_id`; `tool_use_id` is the
+              // SendMessage call when the helper had settled, but the SPAWN's id when
+              // the SDK queued the message for a still-running helper (A01 L7, finding
+              // (w)) — see the attribution just before `subagent_started` below.
+              // `task_started` carries no marker of its own, so `resumed` is derived
+              // from "this id has been seen before".
               const isReentry = tasks.kind(taskId) !== undefined;
               // Still in flight = the previous cycle has not been notified yet.
               const previousCycleOpen = isReentry && tasks.inFlight.has(taskId);
@@ -3427,6 +3632,34 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                   staleNotificationOwed.set(taskId, cycleToolUseIdById.get(taskId) ?? '');
                 }
                 cycleToolUseIdById.set(taskId, toolUseId);
+                // Re-entry attribution (A01): only the EMITTED `toolUseId` may differ from
+                // the raw SDK id. Routing above (`subagentTaskIdByParentToolUseId`,
+                // `cycleToolUseIdById`, `staleNotificationOwed`) keeps the raw id. The
+                // still-running `break` above emits nothing and leaves the pending list.
+                let emittedToolUseId = toolUseId;
+                if (!isReentry) {
+                  // First start: the raw id IS the spawn id; the pending list is not read.
+                  spawnToolUseIdByTaskId.set(taskId, toolUseId);
+                  const spawnName = toolUseId ? spawnNameByAgentCallId.get(toolUseId) : undefined;
+                  if (spawnName !== undefined) {
+                    const named = taskIdsBySpawnName.get(spawnName);
+                    if (named) named.add(taskId);
+                    else taskIdsBySpawnName.set(spawnName, new Set([taskId]));
+                  }
+                } else {
+                  const attributed = attributeResumedSubagentToolUseId(
+                    toolUseId,
+                    e.prompt,
+                    spawnToolUseIdByTaskId.get(taskId),
+                    pendingSendsByTaskId.get(taskId) ?? [],
+                  );
+                  emittedToolUseId = attributed.toolUseId;
+                  if (attributed.pending.length > 0) {
+                    pendingSendsByTaskId.set(taskId, [...attributed.pending]);
+                  } else {
+                    pendingSendsByTaskId.delete(taskId);
+                  }
+                }
                 // A tracked subagent's `subagent_started` — first or `resumed: true` —
                 // re-arms the hold cap exactly as a background task's start does (M17):
                 // the cap measures silence from ANY unit the hold waits on. The still-
@@ -3436,7 +3669,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                   type: 'subagent_started',
                   taskId,
                   description,
-                  toolUseId,
+                  toolUseId: emittedToolUseId,
                   ...(isReentry ? { resumed: true } : {}),
                 };
               }
@@ -3757,6 +3990,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // `Query.interrupt()` (see `interruptRun`): the settle, not the interrupt, is
       // what ends the wait.
       settleAllPending();
+      // Re-entry attribution state is per run: no pending entry outlives `execute()`.
+      pendingSendsByTaskId.clear();
+      spawnToolUseIdByTaskId.clear();
+      spawnNameByAgentCallId.clear();
+      taskIdsBySpawnName.clear();
       await materialized?.cleanup().catch((err) =>
         console.warn('[agent-adapters] claude-code skill cleanup failed', err),
       );

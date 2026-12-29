@@ -10,6 +10,12 @@ import {
   resolveModel,
   getModelContextWindow,
 } from './models.js';
+// The package root, not the module: one M02 criterion is about the context-window
+// metadata *as exported from the package root*, so it must be read through here.
+import {
+  getModelContextWindow as rootGetModelContextWindow,
+  MODEL_CONTEXT_WINDOWS as ROOT_MODEL_CONTEXT_WINDOWS,
+} from './index.js';
 
 describe('fable-5.1 in the model catalog (M02)', () => {
   it('resolves the claude-code alias and is adaptive-thinking-only', () => {
@@ -40,8 +46,11 @@ describe('fable-5.1 in the model catalog (M02)', () => {
 });
 
 describe('opus-5 in the model catalog (M02)', () => {
-  it("resolves the claude-code alias and is adaptive-thinking-only", () => {
+  it("resolveModel('claude-code', 'opus-5') returns 'claude-opus-5'", () => {
     expect(resolveModel('claude-code', 'opus-5')).toBe('claude-opus-5');
+  });
+
+  it("'claude-opus-5' is a member of ADAPTIVE_THINKING_ONLY", () => {
     expect(ADAPTIVE_THINKING_ONLY.has('claude-opus-5')).toBe(true);
   });
 
@@ -62,9 +71,15 @@ describe('opus-5 in the model catalog (M02)', () => {
 });
 
 describe('opus-5.5 in the model catalog (M02)', () => {
-  it('resolves the claude-code alias and is adaptive-thinking-only', () => {
+  it("resolveModel('claude-code', 'opus-5.5') returns 'claude-opus-5-5'", () => {
     expect(resolveModel('claude-code', 'opus-5.5')).toBe('claude-opus-5-5');
+  });
+
+  it("'claude-opus-5-5' is a member of ADAPTIVE_THINKING_ONLY", () => {
     expect(ADAPTIVE_THINKING_ONLY.has('claude-opus-5-5')).toBe(true);
+  });
+
+  it('carries a 1M context window under either spelling', () => {
     expect(getModelContextWindow('claude-code', 'opus-5.5')).toBe(1_000_000);
     expect(getModelContextWindow('claude-code', 'claude-opus-5-5')).toBe(1_000_000);
   });
@@ -83,6 +98,123 @@ describe('opus-5.5 in the model catalog (M02)', () => {
   });
 });
 
+describe('opus-5.6 in the model catalog (M02)', () => {
+  it('resolves the claude-code alias and is adaptive-thinking-only', () => {
+    expect(resolveModel('claude-code', 'opus-5.6')).toBe('claude-opus-5-6');
+    expect(ADAPTIVE_THINKING_ONLY.has('claude-opus-5-6')).toBe(true);
+  });
+
+  it('passes the resolved id through unchanged', () => {
+    expect(resolveModel('claude-code', 'claude-opus-5-6')).toBe('claude-opus-5-6');
+  });
+
+  it('carries a 1M context window under either spelling', () => {
+    expect(getModelContextWindow('claude-code', 'opus-5.6')).toBe(1_000_000);
+    expect(getModelContextWindow('claude-code', 'claude-opus-5-6')).toBe(1_000_000);
+  });
+});
+
+describe('sonnet-5.6 in the model catalog (M02)', () => {
+  it('resolves the claude-code alias and is adaptive-thinking-only', () => {
+    expect(resolveModel('claude-code', 'sonnet-5.6')).toBe('claude-sonnet-5-6');
+    expect(ADAPTIVE_THINKING_ONLY.has('claude-sonnet-5-6')).toBe(true);
+  });
+
+  it('passes the resolved id through unchanged', () => {
+    expect(resolveModel('claude-code', 'claude-sonnet-5-6')).toBe('claude-sonnet-5-6');
+  });
+
+  it('carries a 1M context window under either spelling', () => {
+    expect(getModelContextWindow('claude-code', 'sonnet-5.6')).toBe(1_000_000);
+    expect(getModelContextWindow('claude-code', 'claude-sonnet-5-6')).toBe(1_000_000);
+  });
+});
+
+describe('claude-opus-5.6 in the opencode-openrouter catalog (M02)', () => {
+  it('resolves to the vendor-prefixed id, whose form stays OUT of the bare-id set', () => {
+    expect(resolveModel('opencode-openrouter', 'claude-opus-5.6')).toBe('anthropic/claude-opus-5.6');
+    expect(getModelContextWindow('opencode-openrouter', 'claude-opus-5.6')).toBe(1_000_000);
+    expect(ADAPTIVE_THINKING_ONLY.has('anthropic/claude-opus-5.6')).toBe(false);
+  });
+});
+
+describe('claude-sonnet-5.6 in the opencode-openrouter catalog (M02)', () => {
+  it('resolves to the vendor-prefixed id, whose form stays OUT of the bare-id set', () => {
+    expect(resolveModel('opencode-openrouter', 'claude-sonnet-5.6')).toBe(
+      'anthropic/claude-sonnet-5.6',
+    );
+    expect(getModelContextWindow('opencode-openrouter', 'claude-sonnet-5.6')).toBe(1_000_000);
+    expect(ADAPTIVE_THINKING_ONLY.has('anthropic/claude-sonnet-5.6')).toBe(false);
+  });
+});
+
+describe('claude-sonnet-5 in the opencode-openrouter catalog (M02)', () => {
+  it("resolveModel('opencode-openrouter', 'claude-sonnet-5') returns 'anthropic/claude-sonnet-5'", () => {
+    expect(resolveModel('opencode-openrouter', 'claude-sonnet-5')).toBe('anthropic/claude-sonnet-5');
+  });
+
+  it("the context-window metadata exported from the package root gives 1,000,000 tokens for 'anthropic/claude-sonnet-5'", () => {
+    expect(getModelContextWindow('opencode-openrouter', 'claude-sonnet-5')).toBe(1_000_000);
+    // Through the package root: the resolved id reverse-looks-up to its alias row.
+    expect(rootGetModelContextWindow('opencode-openrouter', 'anthropic/claude-sonnet-5')).toBe(
+      1_000_000,
+    );
+    expect(ROOT_MODEL_CONTEXT_WINDOWS['opencode-openrouter']['claude-sonnet-5']).toBe(1_000_000);
+  });
+});
+
+describe('catalog row order (M02 mirror rule)', () => {
+  // The mirror keeps the row order of each M02 table: getModelsForArchitecture()
+  // returns Object.entries(), so key order is observable, and consumers that take
+  // the first model as their default see the first row.
+  it('keeps the claude-code rows in the M02 table order', () => {
+    expect(Object.keys(MODEL_ALIASES['claude-code'])).toEqual([
+      'fable-5.1',
+      'opus-5.6',
+      'sonnet-5.6',
+      'opus-5.5',
+      'fable-5',
+      'sonnet-5',
+      'sonnet-4.6',
+      'sonnet-4.5',
+      'opus-5',
+      'opus-4.8',
+      'opus-4.7',
+      'opus-4.6',
+      'opus-4.5',
+      'haiku-4.5',
+    ]);
+    expect(Object.keys(MODEL_ALIASES['claude-code'])[0]).toBe('fable-5.1');
+  });
+
+  it('keeps the opencode-openrouter rows in the M02 table order', () => {
+    expect(Object.keys(MODEL_ALIASES['opencode-openrouter'])).toEqual([
+      'kimi-k2.6',
+      'step-3.5-flash',
+      'ling-2.6-1t-free',
+      'minimax-m2.7',
+      'claude-sonnet-5.6',
+      'claude-sonnet-5',
+      'claude-sonnet-4.6',
+      'hy3-preview-free',
+      'gemini-2.5-flash',
+      'nemotron-3-super-free',
+      'claude-fable-5.1',
+      'claude-fable-5',
+      'claude-opus-5.6',
+      'claude-opus-5.5',
+      'claude-opus-5',
+      'claude-opus-4.8',
+      'claude-opus-4.7',
+      'claude-sonnet-4',
+      'claude-opus-4',
+      'gemini-2.5-pro',
+      'deepseek-r1',
+    ]);
+    expect(Object.keys(MODEL_ALIASES['opencode-openrouter'])[0]).toBe('kimi-k2.6');
+  });
+});
+
 describe('ADAPTIVE_THINKING_ONLY membership', () => {
   // Keyed by *resolved* id, never by alias — an alias here would silently never
   // match, and the adapter would push a fixed thinking budget the model rejects.
@@ -97,6 +229,8 @@ describe('ADAPTIVE_THINKING_ONLY membership', () => {
         'claude-opus-4-8',
         'claude-opus-5',
         'claude-opus-5-5',
+        'claude-opus-5-6',
+        'claude-sonnet-5-6',
       ].sort(),
     );
   });

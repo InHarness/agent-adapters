@@ -3,6 +3,49 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.21.1] — 2026-12-29
+
+### Added
+
+- **claude-code: `opus-5.6` → `claude-opus-5-6` and `sonnet-5.6` → `claude-sonnet-5-6`.** Both have a 1M context window and are adaptive-only (they join `ADAPTIVE_THINKING_ONLY`).
+- **opencode-openrouter: `claude-opus-5.6` → `anthropic/claude-opus-5.6` and `claude-sonnet-5.6` → `anthropic/claude-sonnet-5.6`**, both with a 1M context window.
+- **opencode-openrouter: the `claude-sonnet-5` → `anthropic/claude-sonnet-5` row.**
+- **The e2e scripts `test:e2e:claude:opus-5.6` and `test:e2e:claude:sonnet-5.6`.**
+- **`npm run typecheck:e2e`** typechecks the e2e test files (`tsconfig.e2e.json`); the root `typecheck` excludes `*.test.ts`.
+
+### Changed
+
+- **The claude-code dev-pin goes from `^0.3.280` to `^0.3.358`** (resolved 0.3.358, bundled CLI 2.1.358). The floor is CLI 2.1.354 because older CLIs declare a 200 000-token context window for `claude-opus-5-6` and `claude-sonnet-5-6` instead of 1 000 000. Under Claude Code account login on SDK 0.3.280 / CLI 2.1.280, both models ran with no 400; this is unverified under an API key. The peer range is unchanged at `>=0.3.0 <0.4.0`.
+- **Alias order now mirrors the spec catalog.** In `claude-code`, `opus-5.5` moves up. You can see the new order through `getModelsForArchitecture()`. The first rows are unchanged.
+- **claude-code now removes `McpTaskCheck` and `SavePlugin` on every run** (via `disallowedTools`, subagents included, with no config gate). SDK 0.3.358 advertises both at `system:init` with no input schema. Both are in the exported `CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS`; the full set the adapter removes is `CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS`.
+- **claude-code now also removes `SendToProject` and `SendToProjectContext` on every run** (via `disallowedTools`, subagents and `autoApproveTools` included, no config gate). CLI 2.1.358 advertises both at `system:init` only when `canUseTool` is installed (`onUserInput`/`onElicitation`), with no input schema in `sdk-tools.d.ts` 0.3.358. Both join `CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS`; the inventory now has 56 identifiers, 68 names, 8 adapter-suppressed.
+- **Tests only:** the claude-code e2e suite asserts tool gating on the catalog and on executed calls, checks the plan tools with and without a user-input handler, and covers subagent re-entry in both delivery orders (settled and queued). New unit tests replay recorded SDK frames of a queued `SendMessage`.
+
+### Fixed
+
+- **claude-code sets `CLAUDE_CODE_ENABLE_TODO_TOOLS=1` in the CLI environment of every run.** Without it the Claude 5.x CLI offers no task-tracking tool and no `todo_list_updated` is emitted. A `custom_env` entry for the variable replaces the adapter's value.
+- **claude-code: a resumed `subagent_started` for a `SendMessage` the SDK queued now carries that call's id.** When the SDK queues a `SendMessage` for a still-running helper, its resuming `task_started` carries the spawn's `tool_use_id`. The adapter now emits instead the id of the oldest pending `SendMessage` whose text exactly equals `task_started.prompt`. With no match it keeps the spawn's id, which a consumer recognises as an unattributed cycle (`resumed: true` and the first start's `toolUseId`). Internal routing keeps the raw SDK id.
+- **claude-code: a `SendMessage` addressed by a name given to more than one helper is admitted by the outbound gate but never attributed.** It is not recorded as a pending entry, so it is never substituted for the spawn's id on a resumed start.
+
+### Verified against
+
+`@anthropic-ai/claude-agent-sdk` 0.3.358 / CLI 2.1.358, on macOS, logged in with a Claude Code account (no API key), during development of 0.21.1. The published code itself passed the unit tests, typecheck and build; the full live suite was not rerun on it.
+
+- **2026-12-28, full claude-code e2e suite on an early 0.21.1 build, 13 models.** `claude-opus-5-6` and `claude-sonnet-5-6` run, and the CLI declares a 1 000 000-token context window for both. The run found the gaps closed under *Changed* and *Fixed*: the unclassified engine tools, and no `todo_list_updated` on the Claude 5.x models. `sonnet-4.5` was refused for the account and is unverified.
+- **2026-12-28 and 2026-12-29, targeted reruns on later builds.** `todo_list_updated` passes on `sonnet-5`, `opus-5.6` and `sonnet-5.6`; the four unclassified engine tools are absent from the catalog; the plan-mode legs pass.
+- **2026-12-29, subagent re-entry on `sonnet-4.6`.** The re-entry test passes 10 of 10 in both rows, always with the helper settled before the message. The forced-queue probe, which calls the SDK directly, passes 3 of 3.
+
+Not verified:
+
+- Any claude-code behaviour under an API key, including whether SDK 0.3.280 refuses the 5.6 models there.
+- The adapter's attribution of a queued `SendMessage` in a live run. It is covered by unit tests, some of which replay recorded SDK frames.
+- `todo_list_updated` on `fable-5`, `fable-5.1`, `opus-5` and `opus-5.5` with `CLAUDE_CODE_ENABLE_TODO_TOOLS=1`.
+- The hard path-scope gate (OS sandbox) on SDK 0.3.358.
+- What `McpTaskCheck`, `SavePlugin`, `SendToProject` and `SendToProjectContext` touch.
+- The new opencode-openrouter rows in a live run.
+
+[0.21.1]: https://github.com/InHarness/agent-adapters/compare/v0.21.0...v0.21.1
+
 ## [0.21.0] — 2026-12-27
 
 > **Breaking.** Path-scope now hides the tool groups its gate cannot bound, so under `allowedPaths` / `disallowedPaths` a tool the model sees is a tool it can call. The skill tool leaves `shell` for a new `skills` group, and the product tools that move files leave `product-surface` for a new `product-files` group. Read *Breaking* below before upgrading. The new groups also widen `ToolGroup`: an exhaustive `switch` over it needs new `'skills'` and `'product-files'` arms.

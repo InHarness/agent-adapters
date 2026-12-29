@@ -9,11 +9,13 @@ import type { Architecture } from './types.js';
 export const MODEL_ALIASES = {
   'claude-code': {
     'fable-5.1': 'claude-fable-5-1',
+    'opus-5.6': 'claude-opus-5-6',
+    'sonnet-5.6': 'claude-sonnet-5-6',
+    'opus-5.5': 'claude-opus-5-5',
     'fable-5': 'claude-fable-5',
     'sonnet-5': 'claude-sonnet-5',
     'sonnet-4.6': 'claude-sonnet-4-6',
     'sonnet-4.5': 'claude-sonnet-4-5-20250929',
-    'opus-5.5': 'claude-opus-5-5',
     'opus-5': 'claude-opus-5',
     'opus-4.8': 'claude-opus-4-8',
     'opus-4.7': 'claude-opus-4-7',
@@ -44,21 +46,25 @@ export const MODEL_ALIASES = {
   'opencode-openrouter': {
     // Sorted by popularity (most-used first). Top entries match the
     // OpenRouter "Popular models" leaderboard at the time of writing.
+    // A new model with no usage data yet goes directly before its predecessor
+    // in the same family (never into the first row).
     'kimi-k2.6': 'moonshotai/kimi-k2.6',
     'step-3.5-flash': 'stepfun/step-3.5-flash',
     'ling-2.6-1t-free': 'inclusionai/ling-2.6-1t:free',
     'minimax-m2.7': 'minimax/minimax-m2.7',
+    'claude-sonnet-5.6': 'anthropic/claude-sonnet-5.6',
+    'claude-sonnet-5': 'anthropic/claude-sonnet-5',
     'claude-sonnet-4.6': 'anthropic/claude-sonnet-4.6',
     'hy3-preview-free': 'tencent/hy3-preview:free',
     'gemini-2.5-flash': 'google/gemini-2.5-flash',
     'nemotron-3-super-free': 'nvidia/nemotron-3-super:free',
     'claude-fable-5.1': 'anthropic/claude-fable-5.1',
     'claude-fable-5': 'anthropic/claude-fable-5',
+    'claude-opus-5.6': 'anthropic/claude-opus-5.6',
     'claude-opus-5.5': 'anthropic/claude-opus-5.5',
     'claude-opus-5': 'anthropic/claude-opus-5',
     'claude-opus-4.8': 'anthropic/claude-opus-4.8',
     'claude-opus-4.7': 'anthropic/claude-opus-4.7',
-    // Existing aliases retained for backwards compatibility.
     'claude-sonnet-4': 'anthropic/claude-sonnet-4',
     'claude-opus-4': 'anthropic/claude-opus-4',
     'gemini-2.5-pro': 'google/gemini-2.5-pro',
@@ -114,9 +120,12 @@ export const ADAPTIVE_THINKING_ONLY: ReadonlySet<string> = new Set([
   'claude-opus-4-7',
   'claude-opus-4-8',
   'claude-opus-5',
-  // Adaptive thinking is always on and cannot be disabled at ANY effort — a
-  // constraint the model enforces, not only the absence of a fixed-budget mode.
+  // Opus 5.5, Opus 5.6 and Sonnet 5.6: adaptive thinking is always on and
+  // cannot be disabled at ANY effort — a constraint the model enforces, not
+  // only the absence of a fixed-budget mode (5.6: pending verification, M02).
   'claude-opus-5-5',
+  'claude-opus-5-6',
+  'claude-sonnet-5-6',
 ]);
 
 // --- Context window sizes ---
@@ -130,11 +139,13 @@ export const ADAPTIVE_THINKING_ONLY: ReadonlySet<string> = new Set([
 export const MODEL_CONTEXT_WINDOWS: Record<string, Record<string, number>> = {
   'claude-code': {
     'fable-5.1': 1_000_000,
+    'opus-5.6': 1_000_000,
+    'sonnet-5.6': 1_000_000,
+    'opus-5.5': 1_000_000,
     'fable-5': 1_000_000,
     'sonnet-5': 1_000_000,
     'sonnet-4.6': 200_000,
     'sonnet-4.5': 200_000,
-    'opus-5.5': 1_000_000,
     'opus-5': 1_000_000,
     'opus-4.8': 1_000_000,
     'opus-4.7': 200_000,
@@ -164,10 +175,13 @@ export const MODEL_CONTEXT_WINDOWS: Record<string, Record<string, number>> = {
   },
   'opencode-openrouter': {
     'kimi-k2.6': 200_000,
-    'claude-fable-5.1': 1_000_000,
-    'claude-fable-5': 1_000_000,
+    'claude-sonnet-5.6': 1_000_000,
+    'claude-sonnet-5': 1_000_000,
     'claude-sonnet-4.6': 200_000,
     'gemini-2.5-flash': 1_048_576,
+    'claude-fable-5.1': 1_000_000,
+    'claude-fable-5': 1_000_000,
+    'claude-opus-5.6': 1_000_000,
     'claude-opus-5.5': 1_000_000,
     'claude-opus-5': 1_000_000,
     'claude-opus-4.8': 1_000_000,

@@ -249,15 +249,15 @@ describe('claude-code path scoping', () => {
     const disallowed = () => capturedOptions?.disallowedTools as string[];
 
     it('is always set under soft path-scope, with no deny-group', async () => {
-      const { ClaudeCodeAdapter, CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS } = await import('./claude-code.js');
+      const { ClaudeCodeAdapter, CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS } = await import('./claude-code.js');
       await collectEvents(new ClaudeCodeAdapter().execute(createTestParams({ cwd: '/work', allowedPaths: ['/work/a'] })));
       expect(tools()).toBeDefined();
       for (const t of SOFT_HIDDEN) expect(tools(), t).not.toContain(t);
       expect(tools()).toEqual(
         expect.arrayContaining(['Read', 'Write', 'Edit', 'WebFetch', 'Agent', 'SendMessage', 'ToolSearch', 'ExitPlanMode']),
       );
-      // No hidden identifier in the deny backstop: only the suppressed harness tools.
-      expect([...disallowed()].sort()).toEqual([...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS].sort());
+      // No hidden identifier in the deny backstop: only the adapter-suppressed tools.
+      expect([...disallowed()].sort()).toEqual([...CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS].sort());
     });
 
     it('is not set without path-scope and without a deny', async () => {
@@ -830,7 +830,7 @@ describe('claude-code path scoping', () => {
     for (const available of [true, false]) {
       it(`claude_sandbox.enabled with no path field changes nothing (host sandbox ${available ? 'available' : 'unavailable'})`, async () => {
         host.osSandbox = available;
-        const { CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS } = await import('./claude-code.js');
+        const { CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS } = await import('./claude-code.js');
         const baseline = (await run({})).options;
         const { events, options } = await run({ architectureConfig: { claude_sandbox: { enabled: true } } });
 
@@ -839,10 +839,10 @@ describe('claude-code path scoping', () => {
         // Not narrowed: identical to the run without claude_sandbox.
         expect(options?.settingSources).toEqual(baseline?.settingSources);
         expect(options?.settingSources).toBeUndefined();
-        // No group hidden: no residual list, only the suppressed harness tools denied.
+        // No group hidden: no residual list, only the adapter-suppressed tools denied.
         expect(options?.tools).toBeUndefined();
         expect([...(options?.disallowedTools as string[])].sort()).toEqual(
-          [...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS].sort(),
+          [...CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS].sort(),
         );
         // No permission rules, no path-scope sandbox, no ceiling directories.
         expect(options?.settings).toEqual({ crossSessionInbound: 'refuse' });

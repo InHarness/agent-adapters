@@ -1,6 +1,6 @@
 {
   "name": "@inharness-ai/agent-adapters",
-  "version": "0.21.0",
+  "version": "0.21.1",
   "description": "Unified TypeScript interface for AI agent SDKs — Claude Code, Codex, OpenCode, Gemini",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -83,6 +83,8 @@
     "test:e2e": "vitest run --config vitest.config.e2e.ts",
     "test:e2e:claude": "vitest run --config vitest.config.e2e.ts claude-code",
     "test:e2e:claude:fable-5.1": "E2E_CLAUDE_MODEL=fable-5.1 vitest run --config vitest.config.e2e.ts claude-code",
+    "test:e2e:claude:opus-5.6": "E2E_CLAUDE_MODEL=opus-5.6 vitest run --config vitest.config.e2e.ts claude-code",
+    "test:e2e:claude:sonnet-5.6": "E2E_CLAUDE_MODEL=sonnet-5.6 vitest run --config vitest.config.e2e.ts claude-code",
     "test:e2e:claude:fable-5": "E2E_CLAUDE_MODEL=fable-5 vitest run --config vitest.config.e2e.ts claude-code",
     "test:e2e:claude:sonnet-5": "E2E_CLAUDE_MODEL=sonnet-5 vitest run --config vitest.config.e2e.ts claude-code",
     "test:e2e:claude:sonnet-4.5": "E2E_CLAUDE_MODEL=sonnet-4.5 vitest run --config vitest.config.e2e.ts claude-code",
@@ -98,6 +100,7 @@
     "test:e2e:opencode": "vitest run --config vitest.config.e2e.ts opencode",
     "test:e2e:gemini": "vitest run --config vitest.config.e2e.ts gemini",
     "typecheck": "tsc --noEmit",
+    "typecheck:e2e": "tsc -p tsconfig.e2e.json",
     "prepublishOnly": "npm run build",
     "c4s": "npx @inharness-ai/claude4spec"
   },
@@ -106,10 +109,10 @@
   },
   "peerDependencies": {
     "@anthropic-ai/claude-agent-sdk": ">=0.3.0 <0.4.0",
-    "@openai/codex-sdk": ">=0.120.0 <0.121.0",
-    "@opencode-ai/sdk": ">=1.4.0 <2.0.0",
     "@google/gemini-cli-core": ">=0.38.0 <0.39.0",
-    "@modelcontextprotocol/sdk": ">=1.0.0 <2.0.0"
+    "@modelcontextprotocol/sdk": ">=1.0.0 <2.0.0",
+    "@openai/codex-sdk": ">=0.120.0 <0.121.0",
+    "@opencode-ai/sdk": ">=1.4.0 <2.0.0"
   },
   "peerDependenciesMeta": {
     "@anthropic-ai/claude-agent-sdk": {
@@ -129,11 +132,11 @@
     }
   },
   "devDependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.280",
-    "@openai/codex-sdk": "^0.120.0",
-    "@opencode-ai/sdk": "^1.4.6",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.358",
     "@google/gemini-cli-core": "^0.38.0",
     "@modelcontextprotocol/sdk": "^1.29.0",
+    "@openai/codex-sdk": "^0.120.0",
+    "@opencode-ai/sdk": "^1.4.6",
     "@types/node": "^22.0.0",
     "@types/semver": "^7.7.1",
     "tsup": "^8.0.0",

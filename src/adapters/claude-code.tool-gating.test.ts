@@ -13,7 +13,7 @@ import { collectEvents } from '../utils.js';
 import { createTestParams } from '../testing/helpers.js';
 import { AdapterToolPolicyError } from '../types.js';
 import type { UnifiedEvent } from '../types.js';
-import { CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS as SUPPRESSED } from './claude-code.js';
+import { CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS as SUPPRESSED } from './claude-code.js';
 import { ALL_TOOL_GROUPS } from '../tool-groups.js';
 import type { ToolGroup } from '../tool-groups.js';
 
@@ -107,6 +107,16 @@ describe('claude-code tool gating — the shape sent to the SDK', () => {
     expect(tools).toEqual(expect.arrayContaining(['Read', 'Grep', 'WebFetch']));
     expect(tools).not.toContain('Write');
     expect(tools).not.toContain('Bash');
+  });
+
+  // AC `ac-in-plan-mode-the-claude-code-read-only-a`: the plan-mode allowlist names
+  // every current alias of the task-tracking family and the ToolSearch discovery gate.
+  it('in plan mode the allowlist names every task-tracking alias and ToolSearch', async () => {
+    await run({ planMode: true });
+    const tools = capturedOptions?.tools as string[];
+    expect(tools).toEqual(
+      expect.arrayContaining(['TodoWrite', 'TaskCreate', 'TaskGet', 'TaskUpdate', 'TaskList', 'ToolSearch']),
+    );
   });
 });
 
@@ -306,7 +316,7 @@ describe('claude-code tool gating — the eight-group classification', () => {
   });
 
   // AC `ac-on-claude-code-denying-product-surfac`.
-  it('denying `product-surface` leaves ExitPlanMode absent from the tools offered', async () => {
+  it('denying `product-surface` leaves ExitPlanMode absent from the allowlist (options.tools)', async () => {
     await run({ disallowedToolGroups: ['product-surface'] });
     const tools = capturedOptions?.tools as string[];
     expect(tools).not.toContain('ExitPlanMode');
@@ -316,7 +326,7 @@ describe('claude-code tool gating — the eight-group classification', () => {
     expect(tools).toEqual(expect.arrayContaining(['Read', 'Write', 'Bash', 'Agent', 'ReadMcpResource']));
   });
 
-  it('a capability deny keeps product-surface — planMode still offers ExitPlanMode', async () => {
+  it('a capability deny keeps product-surface — planMode keeps ExitPlanMode in the allowlist (options.tools)', async () => {
     await run({ planMode: true });
     expect(capturedOptions?.tools as string[]).toEqual(expect.arrayContaining(['ExitPlanMode', 'EnterPlanMode']));
   });
@@ -351,13 +361,13 @@ describe('claude-code tool gating — the eight-group classification', () => {
     }
   });
 
-  it('classifies every known name exactly once — 52 identifiers plus 12 aliases, 64 names', async () => {
+  it('classifies every known name exactly once — 56 identifiers plus 12 aliases, 68 names', async () => {
     const { claudeCodeKnownBuiltins, CLAUDE_CODE_TOOL_GROUPS, CLAUDE_CODE_CORE_TOOLS } = await import('./claude-code.js');
     const all = claudeCodeKnownBuiltins();
     expect(new Set(all).size).toBe(all.length);
-    expect(all).toHaveLength(64);
+    expect(all).toHaveLength(68);
     expect(CLAUDE_CODE_CORE_TOOLS).toHaveLength(7);
-    expect(SUPPRESSED).toHaveLength(4);
+    expect(SUPPRESSED).toHaveLength(8);
     // Names per group, aliases included (A01 counts identifiers: 5/1/4/6/2/3/2/10/4/4).
     const sizes = Object.fromEntries(ALL_TOOL_GROUPS.map((g) => [g, CLAUDE_CODE_TOOL_GROUPS[g].length]));
     expect(sizes).toEqual({
@@ -479,8 +489,9 @@ describe('claude-code tool gating — the product-files implication and the plan
     }
   });
 
-  // AC: soft path-scope with `planMode: true` offers ExitPlanMode and EnterPlanMode.
-  it('under soft path-scope with planMode, ExitPlanMode and EnterPlanMode are offered', async () => {
+  // AC `ac-on-claude-code-under-soft-path-scope-9` and `ac-on-claude-code-under-soft-path-scope-10`:
+  // soft path-scope with `planMode: true` keeps ExitPlanMode and EnterPlanMode in the allowlist (options.tools).
+  it('under soft path-scope with planMode, ExitPlanMode and EnterPlanMode are in the allowlist (options.tools)', async () => {
     await run({ cwd: '/work', allowedPaths: ['/work/a'], planMode: true });
     expect(capturedOptions?.permissionMode).toBe('dontAsk');
     const tools = capturedOptions?.tools as string[];
@@ -488,8 +499,8 @@ describe('claude-code tool gating — the product-files implication and the plan
     expect(tools).toContain('EnterPlanMode');
   });
 
-  // AC: `planMode: true` and no path field offers ExitPlanMode.
-  it('planMode with no path field offers ExitPlanMode, and the product-files tools are absent', async () => {
+  // AC: `planMode: true` and no path field keeps ExitPlanMode in the allowlist (options.tools).
+  it('planMode with no path field keeps ExitPlanMode in the allowlist (options.tools), and the product-files tools are absent', async () => {
     await run({ planMode: true });
     expect(capturedOptions?.permissionMode).toBe('bypassPermissions');
     const tools = capturedOptions?.tools as string[];
@@ -560,17 +571,17 @@ const ALIASES: Record<string, string> = {
 };
 
 describe('claude-code built-in inventory — identifiers per group (A01 Tool inventory classification)', () => {
-  it('counts 52 identifiers plus 12 aliases — shell 5, skills 1, 64 names', async () => {
+  it('counts 56 identifiers plus 12 aliases — shell 5, skills 1, 68 names', async () => {
     const { claudeCodeKnownBuiltins, CLAUDE_CODE_TOOL_GROUPS } = await import('./claude-code.js');
     const all = claudeCodeKnownBuiltins();
-    expect(all).toHaveLength(64);
+    expect(all).toHaveLength(68);
     expect(Object.keys(ALIASES)).toHaveLength(12);
     for (const [alias, id] of Object.entries(ALIASES)) {
       expect(all, alias).toContain(alias);
       expect(all, id).toContain(id);
     }
     const identifiers = (names: readonly string[]) => names.filter((n) => !(n in ALIASES));
-    expect(identifiers(all)).toHaveLength(52);
+    expect(identifiers(all)).toHaveLength(56);
     const sizes = Object.fromEntries(
       ALL_TOOL_GROUPS.map((g) => [g, identifiers(CLAUDE_CODE_TOOL_GROUPS[g]).length]),
     );
@@ -754,7 +765,18 @@ describe('claude-code built-in inventory — drift guard against the pinned SDK'
     const unknown = schemaNames
       .map((n) => (n in TOOL_NAME ? TOOL_NAME[n] : n))
       .filter((n): n is string => n !== null && !known.has(n));
-    expect(unknown, 'add these to CLAUDE_CODE_TOOL_GROUPS or CLAUDE_CODE_CORE_TOOLS').toEqual([]);
+    // A01 L7, verified-pin log row 2026-12-28, finding (b): `OfferChromeSetup` appears in
+    // sdk-tools.d.ts at the 0.3.358 pin and is deliberately left unclassified until the live
+    // sdk-surface-probe leg 1 shows whether the engine exposes it. Until then M18's
+    // unknown-name rule blocks it under any deny. Any OTHER unknown name still fails here.
+    // `McpTaskCheck` and `SavePlugin` never show up here: they have NO input schema in
+    // sdk-tools.d.ts. They come from the system:init evidence of the same row (2026-12-28,
+    // finding (b)) and sit in CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS (adapter-suppressed).
+    // `SendToProject` and `SendToProjectContext` have no input schema in sdk-tools.d.ts
+    // either: they come from the control catalog of sdk-surface-probe leg 4 (the call that
+    // installs canUseTool; L7 row 2026-12-28, finding (s)) and sit in the same list.
+    const PENDING_AUDIT = ['OfferChromeSetup'];
+    expect(unknown, 'add these to CLAUDE_CODE_TOOL_GROUPS or CLAUDE_CODE_CORE_TOOLS').toEqual(PENDING_AUDIT);
   });
 
   it('assigns every known built-in to at most one place', async () => {
@@ -799,6 +821,34 @@ describe('claude-code hard-suppresses the harness scheduling tools', () => {
     expect(env.FOO).toBe('bar');
   });
 
+  // A01 "Task tracking (M16) — tools enabled on every run".
+  // AC `ac-the-claude-code-adapter-sets-claude-c`.
+  it('sets CLAUDE_CODE_ENABLE_TODO_TOOLS=1 with no tool policy', async () => {
+    await run({});
+    expect((capturedOptions?.env as Record<string, string>).CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe('1');
+  });
+
+  it('sets CLAUDE_CODE_ENABLE_TODO_TOOLS=1 with a denied group', async () => {
+    await run({ disallowedToolGroups: ['shell'] });
+    expect((capturedOptions?.env as Record<string, string>).CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe('1');
+  });
+
+  it('sets CLAUDE_CODE_ENABLE_TODO_TOOLS=1 in plan mode', async () => {
+    await run({ planMode: true });
+    expect((capturedOptions?.env as Record<string, string>).CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe('1');
+  });
+
+  // AC `ac-a-claude-code-enable-todo-tools-entry`: layered below custom_env,
+  // the opposite precedence of CLAUDE_CODE_DISABLE_CRON.
+  it('a custom_env CLAUDE_CODE_ENABLE_TODO_TOOLS entry replaces the adapter value; DISABLE_CRON stays 1', async () => {
+    await run({
+      architectureConfig: { custom_env: { CLAUDE_CODE_ENABLE_TODO_TOOLS: '0' } },
+    });
+    const env = capturedOptions?.env as Record<string, string>;
+    expect(env.CLAUDE_CODE_ENABLE_TODO_TOOLS).toBe('0');
+    expect(env.CLAUDE_CODE_DISABLE_CRON).toBe('1');
+  });
+
   it('suppresses the four in subagent definitions, with or without a denied group', async () => {
     const subagents = [{ name: 'helper', description: 'd', prompt: 'p', tools: ['Read', 'ScheduleWakeup'] }];
     for (const disallowedToolGroups of [[], ['shell']] as const) {
@@ -813,5 +863,88 @@ describe('claude-code hard-suppresses the harness scheduling tools', () => {
     await run({ disallowedToolGroups: ['web'] });
     expect(capturedOptions?.tools as string[]).toContain('Monitor');
     expect(capturedOptions?.disallowedTools as string[]).not.toContain('Monitor');
+  });
+});
+
+// A01 "Engine tools the adapter has not yet classified — always removed".
+// Verifies AC `ac-the-claude-code-adapter-does-not-offe` (`McpTaskCheck` and
+// `SavePlugin`) and AC `ac-the-claude-code-adapter-does-not-offer-sendtoproject`
+// (`SendToProject` and `SendToProjectContext`): none of the four is ever offered
+// to the model, with or without a tool policy.
+describe('claude-code removes the unclassified engine tools (McpTaskCheck, SavePlugin, SendToProject, SendToProjectContext)', () => {
+  const ENGINE = ['McpTaskCheck', 'SavePlugin', 'SendToProject', 'SendToProjectContext'];
+
+  it('exports the four names and folds them into the adapter-suppressed set', async () => {
+    const { CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS, CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS } = await import(
+      './claude-code.js'
+    );
+    expect(CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS).toEqual(ENGINE);
+    expect(SUPPRESSED).toEqual([...CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS, ...ENGINE]);
+    // The scheduling list keeps its own meaning.
+    for (const t of ENGINE) expect(CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS).not.toContain(t);
+  });
+
+  it('with no tool policy: tools unset, disallowedTools carries all four', async () => {
+    await run({});
+    expect(capturedOptions?.tools).toBeUndefined();
+    expect(capturedOptions?.disallowedTools).toEqual(expect.arrayContaining(ENGINE));
+  });
+
+  it('with a denied group: all four in disallowedTools and never in tools', async () => {
+    await run({ disallowedToolGroups: ['shell'] });
+    const tools = capturedOptions?.tools as string[];
+    const deny = capturedOptions?.disallowedTools as string[];
+    expect(deny).toEqual(expect.arrayContaining(ENGINE));
+    for (const t of ENGINE) expect(tools).not.toContain(t);
+    expect(new Set(deny).size).toBe(deny.length);
+  });
+
+  it('under path-scope: all four in disallowedTools and never in tools', async () => {
+    await run({ cwd: '/work', allowedPaths: ['/work/a'] });
+    const tools = capturedOptions?.tools as string[];
+    expect(Array.isArray(tools)).toBe(true);
+    expect(capturedOptions?.disallowedTools).toEqual(expect.arrayContaining(ENGINE));
+    for (const t of ENGINE) expect(tools).not.toContain(t);
+  });
+
+  it('strips all four from autoApproveTools', async () => {
+    await run({ autoApproveTools: ['McpTaskCheck', 'SavePlugin', 'SendToProject', 'SendToProjectContext', 'Read'] });
+    expect(capturedOptions?.allowedTools).toEqual(['Read']);
+  });
+
+  it('carries all four in a subagent definition\'s disallowedTools', async () => {
+    const subagents = [
+      { name: 'helper', description: 'd', prompt: 'p', tools: ['Read', 'SavePlugin', 'SendToProject'] },
+    ];
+    for (const disallowedToolGroups of [[], ['shell']] as const) {
+      await run({ subagents, disallowedToolGroups: [...disallowedToolGroups] });
+      const agents = capturedOptions?.agents as Record<string, { tools: string[]; disallowedTools: string[] }>;
+      expect(agents.helper.disallowedTools).toEqual(expect.arrayContaining(ENGINE));
+      expect(agents.helper.tools).toEqual(['Read']);
+    }
+  });
+
+  // AC `ac-the-claude-code-adapter-does-not-offer-sendtoproject`. The CLI advertises
+  // both names only on a run that installs `canUseTool` — on this adapter a run with
+  // `onUserInput` wired — so that configuration is covered alongside the others.
+  it('never offers SendToProject or SendToProjectContext — no policy, group deny, path-scope, plan mode, onUserInput wired', async () => {
+    const NAMES = ['SendToProject', 'SendToProjectContext'];
+    const configs: Parameters<typeof createTestParams>[0][] = [
+      {},
+      { disallowedToolGroups: ['web'] },
+      { cwd: '/work', allowedPaths: ['/work/a'] },
+      { planMode: true },
+      { onUserInput: async () => ({ action: 'accept', answers: [] }) },
+    ];
+    for (const config of configs) {
+      capturedOptions = null;
+      await run(config);
+      const deny = capturedOptions?.disallowedTools as string[];
+      expect(deny, JSON.stringify(Object.keys(config ?? {}))).toEqual(expect.arrayContaining(NAMES));
+      const tools = capturedOptions?.tools;
+      if (Array.isArray(tools)) {
+        for (const t of NAMES) expect(tools, t).not.toContain(t);
+      }
+    }
   });
 });

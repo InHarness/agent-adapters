@@ -179,11 +179,13 @@ Models marked **adaptive-only** fix their own thinking budget: the adapter leave
 | Architecture | Alias | Full model ID | |
 |---|---|---|---|
 | `claude-code` | `fable-5.1` | `claude-fable-5-1` | adaptive-only |
+| | `opus-5.6` | `claude-opus-5-6` | adaptive-only |
+| | `sonnet-5.6` | `claude-sonnet-5-6` | adaptive-only |
+| | `opus-5.5` | `claude-opus-5-5` | adaptive-only; default effort `medium` |
 | | `fable-5` | `claude-fable-5` | adaptive-only |
 | | `sonnet-5` | `claude-sonnet-5` | adaptive-only |
 | | `sonnet-4.6` | `claude-sonnet-4-6` | |
 | | `sonnet-4.5` | `claude-sonnet-4-5-20250929` | |
-| | `opus-5.5` | `claude-opus-5-5` | adaptive-only; default effort `medium` |
 | | `opus-5` | `claude-opus-5` | adaptive-only |
 | | `opus-4.8` | `claude-opus-4-8` | adaptive-only |
 | | `opus-4.7` | `claude-opus-4-7` | adaptive-only |
@@ -208,12 +210,15 @@ Models marked **adaptive-only** fix their own thinking budget: the adapter leave
 | | `step-3.5-flash` | `stepfun/step-3.5-flash` | |
 | | `ling-2.6-1t-free` | `inclusionai/ling-2.6-1t:free` | |
 | | `minimax-m2.7` | `minimax/minimax-m2.7` | |
+| | `claude-sonnet-5.6` | `anthropic/claude-sonnet-5.6` | |
+| | `claude-sonnet-5` | `anthropic/claude-sonnet-5` | |
 | | `claude-sonnet-4.6` | `anthropic/claude-sonnet-4.6` | |
 | | `hy3-preview-free` | `tencent/hy3-preview:free` | |
 | | `gemini-2.5-flash` | `google/gemini-2.5-flash` | |
 | | `nemotron-3-super-free` | `nvidia/nemotron-3-super:free` | |
 | | `claude-fable-5.1` | `anthropic/claude-fable-5.1` | |
 | | `claude-fable-5` | `anthropic/claude-fable-5` | |
+| | `claude-opus-5.6` | `anthropic/claude-opus-5.6` | |
 | | `claude-opus-5.5` | `anthropic/claude-opus-5.5` | |
 | | `claude-opus-5` | `anthropic/claude-opus-5` | |
 | | `claude-opus-4.8` | `anthropic/claude-opus-4.8` | |
@@ -1042,7 +1047,8 @@ await collectEvents(adapter.execute({
 | `mcp-resources` | the engine's **own** built-ins about MCP: listing and reading a server's resources, refreshing the MCP tool list (claude-code `ListMcpResources(Tool)`, `ReadMcpResource(Tool)`, `ReadMcpResourceDir(Tool)`, `RefreshMcpTools`). A consumer's `mcp__*` tools are never in a group |
 
 Every built-in an adapter knows is classified by exact name: into one group, into the
-**core** (tools the run itself depends on — on claude-code task tracking, `ToolSearch` and
+**core** (tools the run itself depends on — on claude-code task tracking, enabled through
+`CLAUDE_CODE_ENABLE_TODO_TOOLS=1` unless a `custom_env` entry overrides it, `ToolSearch` and
 `AskUserQuestion` — never gated; `AskUserQuestion` is in the catalog only with `onUserInput`
 wired), or into the adapter-suppressed list. On claude-code
 every shell alias (`TaskOutput`/`TaskStop` and their old spellings, `Monitor`, `REPL`) is a
@@ -1288,6 +1294,13 @@ implication), so a plan-mode run loses `SendUserMessage`/`Brief`, `Artifact`, `D
   back on. Under headless drive they are inert: the session closes at `result` and the
   scheduled work is lost silently. They are removed from `autoApproveTools` if listed there.
   The exported list is `CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS`. `Monitor` is not affected.
+- **claude-code never offers `McpTaskCheck`, `SavePlugin`, `SendToProject` or
+  `SendToProjectContext` either** — unclassified engine tools that SDK 0.3.358 advertises
+  without an input schema, so what they reach is unknown. The last two appear only when
+  `canUseTool` is installed, i.e. with `onUserInput`/`onElicitation`. They are removed
+  through `disallowedTools` on every run and to every subagent, with no config to turn
+  them back on. The exported list is `CLAUDE_CODE_UNCLASSIFIED_ENGINE_TOOLS`;
+  `CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS` is the union of both lists.
 - `disallowedToolGroups` is **immutable on resume** — and because plan mode is a preset over
   it, flipping `planMode` on resume is a violation through the same check.
 - `keepToolGroups` is immutable on resume too, compared as the set you passed (order and
