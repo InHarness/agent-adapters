@@ -8,6 +8,7 @@ export {
   assertAdapterReady,
   assertNoBackgroundTasks,
   assertSubagentLifecycle,
+  assertCompactionOrdering,
 } from './contract.js';
 export { MockAdapter, createTestParams } from './helpers.js';
 export {

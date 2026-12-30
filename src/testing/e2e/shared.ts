@@ -23,7 +23,7 @@ import type { ToolGroup } from '../../tool-groups.js';
 // Re-exported so existing imports `from './shared.js'` keep working.
 import { assertNormalizedMessage, assertContentBlock } from '../normalization.js';
 export { assertNormalizedMessage, assertContentBlock };
-import { assertNoBackgroundTasks } from '../contract.js';
+import { assertNoBackgroundTasks, compactionOrderingAssertions } from '../contract.js';
 
 // --- Skip guard ---
 
@@ -60,6 +60,25 @@ export function assertNoBackgroundTasksStream(events: UnifiedEvent[]): void {
   expect(
     failed.map((a) => `${a.name} — ${a.message}`),
     'background tasks must be absent on this adapter, not reported as an error or a warning',
+  ).toEqual([]);
+}
+
+/**
+ * M01/M12: compaction events are ordered, not side-band. Every `compact_failed`
+ * precedes the `result` of its turn, and at most one `compact_started` is open at a
+ * time: a second one before the open compaction closes (at its `compact`, its
+ * `compact_failed`, the turn's `result`, a terminal `error` or the end of the
+ * stream) fails. Any number of `compact` events in one turn, a `compact` with no
+ * `compact_started` before it, and a compaction closed by a terminal `error` or the
+ * end of the stream without a `compact`/`compact_failed`, are accepted — nothing
+ * here fails on them. Same rules as the conformance toolkit (`contract.ts`).
+ */
+export function assertCompactionOrderingStream(events: UnifiedEvent[]): void {
+  const failed = compactionOrderingAssertions(events).filter((a) => !a.passed);
+  expect(
+    failed.map((a) => `${a.name} — ${a.message}`),
+    'compaction events are ordered: a compact_failed must precede its turn\'s result, ' +
+      'and no compact_started opens while a compaction is still open',
   ).toEqual([]);
 }
 
@@ -149,9 +168,13 @@ export function assertSimpleTextStream(events: UnifiedEvent[]): Extract<UnifiedE
   assertEventTypes(events, ['text_delta', 'assistant_message', 'result']);
   assertTextDeltas(events);
 
-  // Result should be the last non-flush event
-  const nonFlush = events.filter((e) => e.type !== 'flush');
-  expect(nonFlush[nonFlush.length - 1].type).toBe('result');
+  // Result should be the last non-warning event: `warning` is the only side-band
+  // event and may legitimately trail the terminal result (M01, M12).
+  const nonWarning = events.filter((e) => e.type !== 'warning');
+  expect(nonWarning[nonWarning.length - 1].type).toBe('result');
+
+  // Compaction events are ordered, not side-band (M01, M12).
+  assertCompactionOrderingStream(events);
 
   const result = events.find((e) => e.type === 'result') as Extract<UnifiedEvent, { type: 'result' }>;
   assertResultEvent(result);
@@ -956,13 +979,35 @@ export function assertImageDescribed(
  * internally consistent with the library contract (see `UsageStats` +
  * `result.contextSize` JSDoc in `src/types.ts`):
  *   - billing `usage` has positive input/output token counts;
- *   - `contextSize` (context-window occupancy) equals `inputTokens + outputTokens`;
+ *   - `contextSize` (context-window occupancy) is positive and at most
+ *     `inputTokens + outputTokens`: on claude-code it is the turn's LAST
+ *     main-session call (M08), while `usage` is the per-turn SUM over all calls.
+ *     An adapter whose `contextSize` is still that sum passes
+ *     `{ contextSizeIsTurnSum: true }` to keep the exact equality;
  *   - each cache bucket, when present, is a non-negative SUBSET of `inputTokens`.
  */
-export function assertUsageLegible(result: Extract<UnifiedEvent, { type: 'result' }>): void {
+export function assertUsageLegible(
+  result: Extract<UnifiedEvent, { type: 'result' }>,
+  options: { contextSizeIsTurnSum?: boolean } = {},
+): void {
   assertUsageStats(result.usage);
+  // `contextSize` is optional in the type (undefined = no window reading), but a
+  // live turn has its `message_delta`, so a live leg must carry a number.
   expect(typeof result.contextSize, 'result.contextSize must be a number').toBe('number');
-  expect(result.contextSize).toBe(result.usage.inputTokens + result.usage.outputTokens);
+  const contextSize = result.contextSize;
+  if (typeof contextSize !== 'number') {
+    throw new Error('result.contextSize must be a number on a live turn');
+  }
+  const turnSum = result.usage.inputTokens + result.usage.outputTokens;
+  if (options.contextSizeIsTurnSum) {
+    expect(contextSize).toBe(turnSum);
+  } else {
+    expect(contextSize, 'contextSize must be positive').toBeGreaterThan(0);
+    expect(
+      contextSize,
+      'contextSize (last main-session call) must not exceed the turn sum',
+    ).toBeLessThanOrEqual(turnSum);
+  }
 
   if (result.usage.cacheReadInputTokens !== undefined) {
     expect(result.usage.cacheReadInputTokens).toBeGreaterThanOrEqual(0);

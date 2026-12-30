@@ -42,7 +42,7 @@ The package is **internal to the `gemini-cli` monorepo**. Google has not publish
 ## Pinned version & TODO
 
 - **Dev**: `^0.38.0` (`package.json`)
-- **Peer**: `>=0.38.0`
+- **Peer**: `>=0.38.0 <0.39.0`
 - **TODO / things to watch**:
   - **ASK_USER_REQUEST channel** — currently we bridge via `TOOL_CONFIRMATION_REQUEST` with `ask_user` details. When Gemini ships a proper `ASK_USER_REQUEST` channel, rewrite the handler and drop the "auto-cancel then async reply" shim.
   - **Thinking deltas** — Gemini 3.1 may ship incremental thinking. If so, switch to `replace: false` for 3.1 models (or feature-detect) and keep `replace: true` only for 2.5.
@@ -81,7 +81,7 @@ The package is **internal to the `gemini-cli` monorepo**. Google has not publish
 | `usage` | accumulated into next `result` | not emitted as its own event |
 | MessageBus `TOOL_CONFIRMATION_REQUEST` details.type=`ask_user` | `user_input_request` (source=`'model-tool'`) | **only when `onUserInput` is provided** — else `ask_user` tool is excluded via `excludeTools` |
 | `error` | `error` | |
-| final flush | `result` | includes estimated usage if native is 0 |
+| end of the stream | `result` | includes estimated usage if native is 0. (Not the `flush` event, which was removed from `UnifiedEvent` in 0.22.0; gemini emits no compaction events) |
 
 <!-- anchor: ewtqml5f -->
 ## Quirks & gotchas

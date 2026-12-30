@@ -31,7 +31,7 @@ OpenCode is the only adapter that requires an **external CLI binary in PATH** an
 ## Pinned version & TODO
 
 - **Dev**: `^1.4.6` (`package.json`)
-- **Peer**: `>=1.4.0`
+- **Peer**: `>=1.4.0 <2.0.0`
 - **TODO / things to watch**:
   - **Non-stdio MCP** — currently SSE/HTTP/SDK MCP servers are **skipped** with warnings. Watch for SSE/HTTP support in OpenCode itself.
   - **`planMode` support** — today it's a warning + no-op. If OpenCode ships a read-only sandbox, wire it up.

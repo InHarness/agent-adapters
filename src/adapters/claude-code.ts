@@ -46,7 +46,7 @@ import {
   type AdapterError,
 } from '../types.js';
 import { resolveModel, ADAPTIVE_THINKING_ONLY } from '../models.js';
-import { redactSecrets } from '../redact.js';
+import { redactByOrigin, type OriginEntry, type ValueOrigin } from '../redact.js';
 import { checkPeerSdkVersion } from '../sdk-version.js';
 import { materializeSkills, type MaterializedSkills } from '../skills-tempdir.js';
 import { assertAnthropicMediaType, readImageAsBase64, readImageAsBase64Sync } from '../images-tempdir.js';
@@ -986,7 +986,15 @@ function debugUsage(): boolean {
 
 // --- Normalization helpers ---
 
-function normalizeClaudeUsage(raw: unknown): UsageStats | undefined {
+/**
+ * @internal Exported for unit tests.
+ *
+ * One SDK usage object (a `result`'s per-turn sum or one call's `message.usage`) as
+ * `UsageStats`: `inputTokens` = input + cache read + cache creation; the cache fields
+ * are only a breakdown of it, present when the SDK reports them. A non-object gives
+ * `undefined`.
+ */
+export function normalizeClaudeUsage(raw: unknown): UsageStats | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const u = raw as Record<string, unknown>;
   const apiInputTokens = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
@@ -1007,6 +1015,198 @@ function normalizeClaudeUsage(raw: unknown): UsageStats | undefined {
     ...(cacheReadInputTokens !== undefined ? { cacheReadInputTokens } : {}),
     ...(cacheCreationInputTokens !== undefined ? { cacheCreationInputTokens } : {}),
   };
+}
+
+/**
+ * A `user` frame the engine produced for compaction rather than a turn of the
+ * conversation: the synthetic compaction-summary message (`isSynthetic: true`) or
+ * the replay of a local command's output (`isReplay: true`, e.g. `/compact`'s
+ * stdout). Read defensively from the frame record — the flags are not in every
+ * SDK typing. Such a frame never enters `result.rawMessages` and emits no event,
+ * whatever its content form (M01 `result` payload invariants, A01 Event mapping).
+ *
+ * @internal Exported for unit tests.
+ */
+export function isCompactionUserFrame(frame: Record<string, unknown>): boolean {
+  return frame.isSynthetic === true || frame.isReplay === true;
+}
+
+/**
+ * The plain text of a synthetic `user` frame (`isSynthetic: true`), for the
+ * compaction `summary` fallback. Its `message.content` is a string after a manual
+ * compaction and an array of text blocks after an automatic one; both are read.
+ * Returns `undefined` for a frame that is not synthetic or carries no text. The
+ * engine's preamble/footer and any transcript path are NOT stripped here — that
+ * belongs to the compaction mapping that consumes this text.
+ *
+ * @internal Exported for unit tests.
+ */
+export function syntheticUserFrameText(frame: Record<string, unknown>): string | undefined {
+  if (frame.isSynthetic !== true) return undefined;
+  const message = frame.message as Record<string, unknown> | undefined;
+  const content = message?.content;
+  if (typeof content === 'string') return content.length > 0 ? content : undefined;
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const block of content) {
+    if (block && typeof block === 'object') {
+      const b = block as Record<string, unknown>;
+      if (b.type === 'text' && typeof b.text === 'string') parts.push(b.text);
+    } else if (typeof block === 'string') {
+      parts.push(block);
+    }
+  }
+  const text = parts.join('\n');
+  return text.length > 0 ? text : undefined;
+}
+
+/**
+ * A `compact_boundary` the adapter holds back until its `summary` is known (A01
+ * Event mapping, owner's decision: the summary may arrive after the boundary, from
+ * the `PostCompact` hook or from the synthetic `user` frame). `index` is the
+ * 1-based ordinal of the boundary within the run, which pairs a late hook with the
+ * compaction it belongs to.
+ */
+interface PendingCompact {
+  index: number;
+  trigger: 'manual' | 'auto';
+  preTokens: number;
+  postTokens?: number;
+  durationMs?: number;
+  /** Cleaned summary from the `PostCompact` hook — the preferred source. */
+  hookSummary?: string;
+  /** Cleaned summary from the synthetic `user` frame — the fallback. */
+  syntheticSummary?: string;
+}
+
+/** A finite, non-negative number, or `undefined` — never an invented value. */
+function nonNegativeFinite(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+/**
+ * The metadata fields of a `compact` event, read defensively from a
+ * `compact_boundary` frame. The SDK typings require only `trigger` and
+ * `pre_tokens`; `postTokens` and `durationMs` are set only when the frame carries
+ * them. `preTokens` is required by the contract and is always a number (0 when the
+ * frame carries nothing readable).
+ *
+ * @internal Exported for unit tests.
+ */
+export function compactFieldsFromBoundary(frame: Record<string, unknown>): {
+  trigger: 'manual' | 'auto';
+  preTokens: number;
+  postTokens?: number;
+  durationMs?: number;
+} {
+  const rawMeta = frame.compact_metadata;
+  const meta =
+    rawMeta && typeof rawMeta === 'object' && !Array.isArray(rawMeta) ? (rawMeta as Record<string, unknown>) : {};
+  const trigger: 'manual' | 'auto' = meta.trigger === 'auto' ? 'auto' : 'manual';
+  const preTokens = nonNegativeFinite(meta.pre_tokens) ?? 0;
+  const postTokens = nonNegativeFinite(meta.post_tokens);
+  const durationMs = nonNegativeFinite(meta.duration_ms);
+  return {
+    trigger,
+    preTokens,
+    ...(postTokens !== undefined ? { postTokens } : {}),
+    ...(durationMs !== undefined ? { durationMs } : {}),
+  };
+}
+
+/**
+ * A local transcript path: anything absolute (or `~`-rooted) under a
+ * `.claude/projects/` directory; a path whose file name has the transcript's
+ * shape — a session id (UUID) followed by `.jsonl` — wherever the config dir was
+ * relocated; and the path that follows "transcript at:". All are removed from a
+ * compaction summary (AC: "The summary of a compact event never contains a local
+ * transcript path."). Other `.jsonl` paths (project files the user works on) are
+ * kept: only the transcript path is removed.
+ */
+const CLAUDE_PROJECTS_PATH_RE = /[ \t]?(?:[A-Za-z]:)?(?:~|[\\/])[^\s"'`<>()[\]]*?\.claude[\\/]projects[\\/][^\s"'`<>()[\]]*/g;
+const SESSION_JSONL_PATH_RE =
+  /[ \t]?(?:(?:[A-Za-z]:)?(?:~|[\\/])[^\s"'`<>()[\]]*?)?[\\/][0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl\b/gi;
+const TRANSCRIPT_AT_PATH_RE = /(\btranscript at:?)[ \t]+(?:[A-Za-z]:)?(?:~|[\\/])[^\s"'`<>()[\]]*/gi;
+
+/**
+ * The model's compaction summary, cleaned for the `compact` event's `summary`:
+ *
+ * - the analysis block (`<analysis>…</analysis>`, or the formatted `Analysis:`
+ *   section) and the summary markers (`<summary>` tags, a leading `Summary:`) are
+ *   stripped;
+ * - the engine's preamble ("This session is being continued…") and footer (the
+ *   "read the full transcript at:" line, the "Please continue the conversation…"
+ *   instruction) are removed — they appear in the synthetic `user` frame;
+ * - every local transcript path is removed.
+ *
+ * Returns `undefined` when nothing is left: an absent summary means "unknown".
+ *
+ * @internal Exported for unit tests.
+ */
+export function cleanCompactSummary(raw: string): string | undefined {
+  let s = raw.replace(/\r\n/g, '\n');
+  // Engine preamble of the synthetic frame.
+  s = s.replace(/^\s*This session is being continued from a previous conversation[^\n]*\n*/i, '');
+  // Engine footer: the transcript pointer line and the continuation instruction.
+  s = s.replace(/^.*If you need specific details from before compaction.*$/gim, '');
+  s = s.replace(/^.*Please continue the conversation from where we left off[\s\S]*$/im, '');
+  s = s.replace(/^\s*Recent messages are preserved verbatim\.?\s*$/gim, '');
+  // Analysis scaffolding and summary markers.
+  s = s.replace(/<analysis>[\s\S]*?<\/analysis>/gi, '');
+  const tagged = /<summary>([\s\S]*?)(?:<\/summary>|$)/i.exec(s);
+  if (tagged) s = tagged[1];
+  s = s.replace(/<\/?(?:analysis|summary)>/gi, '');
+  s = s.replace(/^\s*Analysis:\s*\n[\s\S]*?\n\s*Summary:[ \t]*\n?/i, '');
+  s = s.replace(/^\s*Summary:[ \t]*\n?/i, '');
+  // Local transcript paths, then any pointer sentence the path removal left dangling.
+  s = s
+    .replace(TRANSCRIPT_AT_PATH_RE, '$1')
+    .replace(CLAUDE_PROJECTS_PATH_RE, '')
+    .replace(SESSION_JSONL_PATH_RE, '');
+  s = s.replace(/^.*\btranscript at:?[ \t]*$/gim, '');
+  s = s.replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+  return s.length > 0 ? s : undefined;
+}
+
+/**
+ * The cleaned summary a `PostCompact` hook input carries, read defensively
+ * (`compact_summary`, or `summary` on a differently shaped SDK). `undefined` when
+ * the input carries none.
+ *
+ * @internal Exported for unit tests.
+ */
+export function compactSummaryFromHookInput(input: unknown): string | undefined {
+  if (!input || typeof input !== 'object') return undefined;
+  const rec = input as Record<string, unknown>;
+  const raw = typeof rec.compact_summary === 'string' ? rec.compact_summary : rec.summary;
+  return typeof raw === 'string' ? cleanCompactSummary(raw) : undefined;
+}
+
+/**
+ * Whether an SDK frame shows that the summary of a held-back `compact` will not
+ * arrive any more, so the `compact` must be emitted before this frame's own events:
+ * model output, a tool event, the turn's `result`, or the start of another
+ * compaction (`status` `compacting` / failed, a further `compact_boundary`).
+ * The frames that make up a compaction (the synthetic and replay `user` frames, a
+ * re-announced `init`, any other `status`) and the side frames that emit nothing
+ * of their own keep it held. The order of the `/compact` frames is not assumed.
+ */
+function endsCompactionWindow(event: Record<string, unknown>): boolean {
+  switch (event.type) {
+    case 'stream_event':
+    case 'assistant':
+    case 'tool_use_summary':
+    case 'result':
+      return true;
+    case 'user':
+      return !isCompactionUserFrame(event);
+    case 'system':
+      if (event.subtype === 'compact_boundary') return true;
+      if (event.subtype === 'status') return event.status === 'compacting' || event.compact_result === 'failed';
+      return false;
+    default:
+      return false;
+  }
 }
 
 /** @internal Exported for unit tests. */
@@ -2076,6 +2276,20 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       ...customEnv,
       CLAUDE_CODE_DISABLE_CRON: '1',
     };
+    // Origin of every env value, recorded in the same order as the merge above so
+    // the last writer decides (M14 redaction by origin on `adapter_ready`). Values
+    // the adapter set and `custom_env` left alone stay in clear; an adapter value
+    // `custom_env` overrode is the consumer's and is redacted.
+    const envOrigin: Record<string, ValueOrigin> = {};
+    for (const key of Object.keys(process.env)) envOrigin[key] = 'host_env';
+    if (config.ollama_baseUrl) envOrigin.ANTHROPIC_BASE_URL = 'adapter';
+    envOrigin.CLAUDE_CODE_ENABLE_TODO_TOOLS = 'adapter';
+    for (const key of Object.keys(customEnv ?? {})) envOrigin[key] = 'custom_env';
+    envOrigin.CLAUDE_CODE_DISABLE_CRON = 'adapter';
+    const sdkConfigOrigins: OriginEntry[] = Object.entries(envOrigin).map(([key, origin]) => ({
+      path: ['options', 'env', key],
+      origin,
+    }));
 
     // MCP servers — SDK accepts all config types: stdio, SSE, HTTP, and SDK (in-process).
     // Our McpServerConfig union matches the SDK's McpServerConfig type.
@@ -2107,6 +2321,11 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         } else {
           // Stdio, SSE, HTTP — pass through as-is
           sdkServers[name] = serverConfig;
+          // Their env and headers are consumer-supplied: redacted on adapter_ready.
+          sdkConfigOrigins.push(
+            { path: ['options', 'mcpServers', name, 'env'], origin: 'mcp_env' },
+            { path: ['options', 'mcpServers', name, 'headers'], origin: 'mcp_headers' },
+          );
         }
       }
       (options as Record<string, unknown>).mcpServers = sdkServers;
@@ -2827,6 +3046,82 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
      * unpaired at this moment — a subagent that settled and had not yet been
      * re-entered is not in flight, and nothing is synthesized for it.
      */
+    // ── Compaction (A01 Event mapping, M01 compaction events) ──
+    // A `compact_boundary` is held back as `pendingCompact` until its summary is known:
+    // the `PostCompact` hook's (preferred) or the synthetic `user` frame's (fallback)
+    // may arrive after the boundary. It is emitted as soon as the hook's summary is
+    // there, or before the first frame that shows none will come (`endsCompactionWindow`),
+    // and at the latest on every path that ends the run — so it is never lost, and
+    // `compact_started`, `compact`, `result` keep their order.
+    let pendingCompact: PendingCompact | null = null;
+    /** Boundaries seen this run; a boundary's ordinal is its `PendingCompact.index`. */
+    let compactBoundaryCount = 0;
+    /** Main-session `PostCompact` hook calls this run, paired with boundaries by ordinal. */
+    let postCompactHookCount = 0;
+    /** A hook summary that arrived before its boundary, keyed by that boundary's ordinal. */
+    let earlyHookSummary: { index: number; summary?: string } | null = null;
+    /** A synthetic-frame summary that arrived before its boundary (same compaction window). */
+    let earlySyntheticSummary: string | undefined;
+    /** Whether a `compact_failed` was already emitted since the last compaction opened. */
+    let compactFailedEmitted = false;
+    /**
+     * Whether a compaction is open (M01 compaction events, A01 Event mapping): from
+     * the first `status` `compacting` until its `compact_boundary`, its
+     * `compact_failed` or the turn's `result`. While it is open, a repeated
+     * `compacting` (the engine re-reports about every 30 s) yields nothing, so one
+     * compaction yields at most one `compact_started`. A run that ends with it open
+     * (abort, idle clock, SDK error, end of stream) emits neither `compact` nor
+     * `compact_failed` for it: only a boundary that arrived is ever flushed.
+     */
+    let compactionOpen = false;
+    /**
+     * Per turn, reset after the turn's `result`: whether a `compact_boundary` frame or a
+     * `status` frame with `compact_result: 'failed'` was seen. The local-command `result`
+     * fallback `compact_failed` reads it (it fires only when neither was seen).
+     */
+    const compactTurn = { boundarySeen: false, failedSeen: false };
+    /**
+     * Per turn, reset at every `result` (M08, A01 Per-capability consumption — Frames
+     * to calls): the turn's main-session model calls, keyed by `message.id`, in the
+     * order seen. A call OPENS at a `message_start` stream event with
+     * `parent_tool_use_id == null`; its input side (`input`, normalized with
+     * `normalizeClaudeUsage`) comes from the `assistant` frame(s) with the same id, and
+     * its output side (`outputTokens`) from the LAST `message_delta` after that
+     * `message_start`. The two may arrive in either order. An entry created by an
+     * `assistant` frame alone is not a call opened by the rule and never becomes the
+     * last call on its own. Subagent frames never touch it. A `compact_boundary`
+     * discards it, so after a mid-turn auto-compaction only a call opened after the
+     * boundary counts.
+     */
+    const mainCalls = new Map<string, { input?: UsageStats; outputTokens?: number }>();
+    /** `message.id` of the turn's latest main-session `message_start`, or undefined. */
+    let latestMainCallId: string | undefined;
+    const mainCallEntry = (id: string): { input?: UsageStats; outputTokens?: number } => {
+      let entry = mainCalls.get(id);
+      if (!entry) {
+        entry = {};
+        mainCalls.set(id, entry);
+      }
+      return entry;
+    };
+    const resetMainCalls = (): void => {
+      mainCalls.clear();
+      latestMainCallId = undefined;
+    };
+    const flushPendingCompact = function* (): Generator<UnifiedEvent> {
+      if (!pendingCompact) return;
+      const p = pendingCompact;
+      pendingCompact = null;
+      const summary = p.hookSummary ?? p.syntheticSummary;
+      yield {
+        type: 'compact',
+        trigger: p.trigger,
+        preTokens: p.preTokens,
+        ...(p.postTokens !== undefined ? { postTokens: p.postTokens } : {}),
+        ...(p.durationMs !== undefined ? { durationMs: p.durationMs } : {}),
+        ...(summary !== undefined ? { summary } : {}),
+      };
+    };
     const flushOpenSubagents = function* (): Generator<UnifiedEvent> {
       // The run is ending: no per-unit cap may fire while the consumer holds one of
       // the events below and replace the reason the run is actually ending for.
@@ -2842,6 +3137,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // synthesized `subagent_completed` must not rewrite the terminal reason.
       const error = terminalRuntimeError();
       settleAllPending();
+      // A held-back compaction is reported, without a summary if none came, before
+      // the run ends — a `compact` is never lost.
+      yield* flushPendingCompact();
       yield* flushOpenSubagents();
       yield { type: 'error', error, phase: 'runtime' };
     };
@@ -2901,7 +3199,8 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
     yield {
       type: 'adapter_ready',
       adapter: 'claude-code',
-      sdkConfig: redactSecrets({ options }),
+      // Redacts a copy: `options` itself is what the SDK receives, unchanged.
+      sdkConfig: redactByOrigin({ options }, sdkConfigOrigins),
       ...(pathScope.requested ? { pathScope } : {}),
     };
 
@@ -3061,6 +3360,48 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       } as Options['hooks'];
     }
 
+    // `PostCompact` — the preferred source of a `compact` event's `summary` (A01 Event
+    // mapping). Registered additively, on the `Stop` pattern above: existing
+    // `PostCompact` entries, the `PreToolUse` gates and the project hooks the CLI
+    // merges from settingSources all stay. The callback only observes — it records the
+    // summary for its compaction and returns `{continue: true}`. `PreCompact` is
+    // deliberately NOT registered: `trigger` comes from the boundary frame.
+    //
+    // The hook and the boundary frame are not ordered: a hook is paired with the
+    // boundary of the same ordinal. A hook ahead of its boundary is kept until the
+    // boundary arrives; one behind it lands on the held-back `compact`, which is then
+    // emitted at once (the loop is woken for it); one whose `compact` was already
+    // emitted is dropped. A subagent's hook (it carries `agent_id`) is not the main
+    // session's compaction and is ignored.
+    {
+      const existingHooks = (options.hooks ?? {}) as Record<string, unknown[]>;
+      options.hooks = {
+        ...existingHooks,
+        PostCompact: [
+          ...(existingHooks.PostCompact ?? []),
+          {
+            hooks: [
+              async (input: unknown) => {
+                const agentId = (input as { agent_id?: unknown } | null)?.agent_id;
+                if (typeof agentId === 'string' && agentId.length > 0) return { continue: true };
+                postCompactHookCount += 1;
+                const index = postCompactHookCount;
+                const summary = compactSummaryFromHookInput(input);
+                if (index > compactBoundaryCount) {
+                  earlyHookSummary = { index, summary };
+                } else if (pendingCompact && pendingCompact.index === index && summary !== undefined) {
+                  pendingCompact.hookSummary = summary;
+                  userInputWaker?.();
+                  userInputWaker = null;
+                }
+                return { continue: true };
+              },
+            ],
+          },
+        ],
+      } as Options['hooks'];
+    }
+
     // One SDK-type MCP server instance per run. Claimed as late as possible — right
     // before the CLI is spawned — so every earlier failure path exits without a claim
     // to unwind; from here on the finally below owns the release. A reuse therefore
@@ -3122,6 +3463,9 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
       // Main loop: race between SDK messages and pending user-input requests.
       loop: while (true) {
+        // A held-back compaction whose `PostCompact` summary has arrived is complete:
+        // emit it now rather than waiting for the next frame.
+        if (pendingCompact?.hookSummary !== undefined) yield* flushPendingCompact();
         // Drain pending user-input requests first. Each one yields a UnifiedEvent,
         // awaits the consumer handler, then resolves the SDK-side promise.
         while (pendingUserInputs.length > 0) {
@@ -3250,7 +3594,25 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
           return;
         }
 
-        sessionId = (event as Record<string, unknown>).session_id as string | undefined ?? sessionId;
+        // A `system` `init` arriving mid-run (the engine re-announcing its session, as
+        // in a `/compact` turn) changes no reported state: once the run knows its
+        // session, a later init does not move it (A01 Event mapping, M14).
+        const isLateSystemInit =
+          event.type === 'system' &&
+          (event as Record<string, unknown>).subtype === 'init' &&
+          sessionId !== undefined;
+        if (!isLateSystemInit) {
+          sessionId = (event as Record<string, unknown>).session_id as string | undefined ?? sessionId;
+        }
+
+        // A frame that shows the held-back compaction's summary will not come (model
+        // output, a tool event, the `result`, the next compaction): the `compact` goes
+        // out first, without a summary if none came, so it lands before this frame's
+        // own events. A synthetic summary still waiting for its boundary is stale now.
+        if (endsCompactionWindow(event as Record<string, unknown>)) {
+          yield* flushPendingCompact();
+          if ((event as Record<string, unknown>).subtype !== 'compact_boundary') earlySyntheticSummary = undefined;
+        }
 
         switch (event.type) {
           case 'stream_event': {
@@ -3260,6 +3622,31 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
             const subagentTaskId = parentToolUseId
               ? subagentTaskIdByParentToolUseId.get(parentToolUseId)
               : undefined;
+
+            // Call tracking for `contextSize` (M08, A01 Frames to calls). Subagent
+            // stream events do not count. No UnifiedEvent is emitted for either.
+            if (!isSubagent && streamEvent.type === 'message_start') {
+              const message = streamEvent.message;
+              const id =
+                message && typeof message === 'object'
+                  ? (message as Record<string, unknown>).id
+                  : undefined;
+              if (typeof id === 'string' && id.length > 0) {
+                mainCallEntry(id);
+                latestMainCallId = id;
+              }
+            } else if (!isSubagent && streamEvent.type === 'message_delta') {
+              // Belongs to the latest main-session `message_start`; the last one wins.
+              // Only `usage.output_tokens` is read; a non-number leaves it unset.
+              const usage = streamEvent.usage;
+              const outputTokens =
+                usage && typeof usage === 'object'
+                  ? (usage as Record<string, unknown>).output_tokens
+                  : undefined;
+              if (latestMainCallId !== undefined && typeof outputTokens === 'number' && Number.isFinite(outputTokens)) {
+                mainCallEntry(latestMainCallId).outputTokens = outputTokens;
+              }
+            }
 
             if (streamEvent.type === 'content_block_delta') {
               const delta = streamEvent.delta as Record<string, unknown>;
@@ -3276,6 +3663,19 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
             const normalized = normalizeAssistantMessage(event);
             const parentToolUseId = event.parent_tool_use_id ?? undefined;
             const isSubagent = parentToolUseId != null;
+            // The input side of the main-session call with this `message.id` (M08, A01
+            // Frames to calls), whether or not its `message_start` came first. Read
+            // defensively: a frame without an id or an object `message.usage` is skipped.
+            if (!isSubagent) {
+              const message = (event as Record<string, unknown>).message;
+              if (message && typeof message === 'object') {
+                const id = (message as Record<string, unknown>).id;
+                const callUsage = normalizeClaudeUsage((message as Record<string, unknown>).usage);
+                if (callUsage && typeof id === 'string' && id.length > 0) {
+                  mainCallEntry(id).input = callUsage;
+                }
+              }
+            }
             const subagentTaskId = parentToolUseId
               ? subagentTaskIdByParentToolUseId.get(parentToolUseId)
               : undefined;
@@ -3421,6 +3821,27 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
           case 'user': {
             const userMsg = event as Record<string, unknown>;
+            // Compaction frames (synthetic summary, replayed local-command output)
+            // are not conversation: no tool_result or other event, and never into
+            // rawMessages, whatever their content form. Checked before any
+            // tool_result mapping and before the push below. The synthetic frame's
+            // text stays readable through `syntheticUserFrameText` for the summary
+            // fallback of the compaction mapping.
+            if (isCompactionUserFrame(userMsg)) {
+              // The synthetic summary frame is the fallback source of a `compact`'s
+              // `summary` (main session only); it may arrive before or after its boundary.
+              const syntheticText =
+                userMsg.parent_tool_use_id == null ? syntheticUserFrameText(userMsg) : undefined;
+              const syntheticSummary = syntheticText !== undefined ? cleanCompactSummary(syntheticText) : undefined;
+              if (syntheticSummary !== undefined) {
+                if (pendingCompact) {
+                  pendingCompact.syntheticSummary ??= syntheticSummary;
+                } else {
+                  earlySyntheticSummary = syntheticSummary;
+                }
+              }
+              break;
+            }
             const parentToolUseId = (userMsg.parent_tool_use_id as string | undefined) ?? undefined;
             const isSubagent = parentToolUseId != null;
             const subagentTaskId = parentToolUseId
@@ -3554,7 +3975,37 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
 
           case 'system': {
             const subtype = (event as Record<string, unknown>).subtype as string;
-            if (subtype === 'task_started') {
+            if (subtype === 'init') {
+              // Session announcement. `adapter_ready` is emitted once, before
+              // `query()`; an init — the first or one re-announced mid-run in a
+              // `/compact` turn — yields no event (M14: exactly one adapter_ready).
+            } else if (subtype === 'status') {
+              // `compacting` announces a compaction; `compact_result: 'failed'` reports
+              // its failure (never an `error` event, at most one per compaction); any
+              // other status yields nothing.
+              const e = event as Record<string, unknown>;
+              if (e.compact_result === 'failed') {
+                compactTurn.failedSeen = true;
+                // The failure closes the compaction.
+                compactionOpen = false;
+                if (!compactFailedEmitted) {
+                  compactFailedEmitted = true;
+                  const error =
+                    typeof e.compact_error === 'string' && e.compact_error.length > 0 ? e.compact_error : undefined;
+                  yield { type: 'compact_failed', ...(error !== undefined ? { error } : {}) };
+                }
+              } else if (e.status === 'compacting') {
+                // Only the first `compacting` of a compaction opens it; a repeat while
+                // it is open yields nothing. `status: null` with
+                // `compact_result: 'success'` falls through below and closes nothing:
+                // the `compact_boundary` that follows it does.
+                if (!compactionOpen) {
+                  compactionOpen = true;
+                  compactFailedEmitted = false;
+                  yield { type: 'compact_started' };
+                }
+              }
+            } else if (subtype === 'task_started') {
               const e = event as Record<string, unknown>;
               const taskId = e.task_id as string;
               const toolUseId = (e.tool_use_id as string) ?? '';
@@ -3798,7 +4249,36 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                 hold.touch(event);
               }
             } else if (subtype === 'compact_boundary') {
-              yield { type: 'flush' };
+              // The full `compact`: metadata from `compact_metadata` (read defensively),
+              // plus the summary, which may still be on its way — so the event is held
+              // back (see `pendingCompact`). A previous held-back compaction was already
+              // emitted above: each compaction yields its own `compact`.
+              compactTurn.boundarySeen = true;
+              // The boundary closes the compaction it ends.
+              compactionOpen = false;
+              // The context before the boundary is gone: a call made before it no
+              // longer describes the window (M08 edge case, auto-compaction mid turn).
+              resetMainCalls();
+              compactBoundaryCount += 1;
+              const index = compactBoundaryCount;
+              const held: PendingCompact = {
+                index,
+                ...compactFieldsFromBoundary(event as Record<string, unknown>),
+              };
+              // Written by the hook callback, so read through a cast: control flow cannot
+              // see that assignment.
+              const early = earlyHookSummary as { index: number; summary?: string } | null;
+              if (early?.index === index && early.summary !== undefined) {
+                held.hookSummary = early.summary;
+              }
+              if (early && early.index <= index) earlyHookSummary = null;
+              if (earlySyntheticSummary !== undefined) {
+                held.syntheticSummary = earlySyntheticSummary;
+                earlySyntheticSummary = undefined;
+              }
+              pendingCompact = held;
+              // The preferred summary is already here: nothing left to wait for.
+              if (held.hookSummary !== undefined) yield* flushPendingCompact();
             }
             break;
           }
@@ -3830,9 +4310,58 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
               suppressedTaskTypes,
             );
 
-            if (resultEvent.subtype === 'success') {
+            // A turn that ran a local command (`/compact`) with no model generation
+            // (A01 Event mapping, M01 `result` payload invariants, M08). The field is
+            // read defensively: only the one value the contract knows is mapped.
+            const localCommand = resultEvent.local_command === 'compact' ? ('compact' as const) : undefined;
+
+            if (resultEvent.subtype === 'success' && localCommand !== undefined) {
+              // A compaction still held back goes out first: `compact` before `result`.
+              yield* flushPendingCompact();
+              // The fallback failure report: a local `/compact` whose turn carried neither
+              // a `compact_boundary` nor a `status` frame with `compact_result: 'failed'`
+              // did not compact (an empty session, compaction disabled). The primary
+              // source already reported a failure, so at most one `compact_failed` per
+              // failed compaction, and never an `error` event. `error` only when the
+              // frame supplies one.
+              if (!compactTurn.boundarySeen && !compactTurn.failedSeen) {
+                const error =
+                  typeof resultEvent.compact_error === 'string' && resultEvent.compact_error.length > 0
+                    ? resultEvent.compact_error
+                    : undefined;
+                compactionOpen = false;
+                yield { type: 'compact_failed', ...(error !== undefined ? { error } : {}) };
+              }
+              // Not a context-window reading: no main-session model call ran, so usage is
+              // all zeros and `contextSize` is 0 (M08), whatever the frame reports.
+              yield {
+                type: 'result',
+                output: typeof resultEvent.result === 'string' ? resultEvent.result : '',
+                rawMessages,
+                localCommand,
+                usage: { inputTokens: 0, outputTokens: 0 },
+                contextSize: 0,
+                sessionId,
+                ...(lastTodoSnapshot ? { todoListSnapshot: lastTodoSnapshot } : {}),
+                ...(backgroundTasks.length ? { backgroundTasks } : {}),
+              };
+            } else if (resultEvent.subtype === 'success') {
+              // `usage` is the SDK's per-turn SUM over the turn's model calls (billing).
               const claudeUsage = normalizeClaudeUsage(resultEvent.usage) ?? { inputTokens: 0, outputTokens: 0 };
-              const contextSize = claudeUsage.inputTokens + claudeUsage.outputTokens;
+              // `contextSize` is the LAST main-session call's prompt plus output (M08),
+              // never a sum over calls — not even as a fallback. The last call is the
+              // one opened by the turn's latest main-session `message_start`; its input
+              // side is its `assistant` frame's usage, its output side its last
+              // `message_delta`'s `output_tokens`. When there is no such call after the
+              // turn's last compaction, or it lacks either frame, there is no reading
+              // of the window and `contextSize` is undefined (key absent; M08 edge
+              // case). The `assistant` frame's `output_tokens` never stands in, and the
+              // reading is never input-only. 0 is reserved for local-command results.
+              const lastMainCall = latestMainCallId !== undefined ? mainCalls.get(latestMainCallId) : undefined;
+              const contextSize =
+                lastMainCall?.input !== undefined && lastMainCall.outputTokens !== undefined
+                  ? lastMainCall.input.inputTokens + lastMainCall.outputTokens
+                  : undefined;
               if (debugUsage()) {
                 // Mirrors codex's `[agent-adapters codex] turn.completed` log.
                 // Anthropic exposes input_tokens (fresh), cache_read_input_tokens,
@@ -3841,10 +4370,16 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                 // (OpenAI convention; see UsageStats JSDoc). This log shows
                 // both the raw SDK shape and the normalized emit so cache
                 // overlap / contextSize / fresh math can be verified.
+                // normalizedUsage is the turn SUM (billing); contextSize comes from
+                // lastMainCall, the turn's last main-session call merged from its
+                // `assistant` frame (input) and last `message_delta` (outputTokens).
                 console.error('[agent-adapters claude-code] result', {
                   rawSdkUsage: resultEvent.usage,
                   normalizedUsage: claudeUsage,
-                  contextSize,
+                  lastMainCall: lastMainCall
+                    ? { id: latestMainCallId, input: lastMainCall.input ?? null, outputTokens: lastMainCall.outputTokens ?? null }
+                    : null,
+                  contextSize: contextSize ?? null,
                   sessionId,
                   resumed: params.resumeSessionId ?? null,
                 });
@@ -3866,7 +4401,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
                 // query()'s tokens. Do not double-count with per-message usage on
                 // NormalizedMessage.
                 usage: claudeUsage,
-                contextSize,
+                ...(contextSize !== undefined ? { contextSize } : {}),
                 sessionId,
                 ...(lastTodoSnapshot ? { todoListSnapshot: lastTodoSnapshot } : {}),
                 ...(backgroundTasks.length ? { backgroundTasks } : {}),
@@ -3931,6 +4466,14 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
             // done their job. Forgetting them is what stops one early subagent from
             // arming the hold at every later `result` for the rest of the run.
             tasks.markTurnBoundary();
+            // The main-session call tracking is per turn, whatever branch ran above.
+            resetMainCalls();
+            // The compaction record is per turn, and the turn's `result` closes a
+            // compaction still open (M01): a later `compacting`, the continuation
+            // turn after a held `result` included, opens a new one.
+            compactTurn.boundarySeen = false;
+            compactTurn.failedSeen = false;
+            compactionOpen = false;
             break;
           }
 
@@ -3953,6 +4496,10 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
         return;
       }
 
+      // The stream ended with a compaction still held back: report it, without a
+      // summary if none came. A `compact` is never lost.
+      yield* flushPendingCompact();
+
       // The ORDINARY end of the run, and it carries the same obligation. A turn can end
       // with a delegation the engine never reported on — `error_max_turns` closes the
       // channel while an Agent-tool `task_notification` is still seconds away — and once
@@ -3969,6 +4516,7 @@ export class ClaudeCodeAdapter implements RuntimeAdapter {
       // failure, CLI crash). The run still ends here, so every subagent it still has
       // open still has to be closed — before the error, never after it.
       settleAllPending();
+      yield* flushPendingCompact();
       yield* flushOpenSubagents();
       yield { type: 'error', error: err instanceof Error ? err : new Error(String(err)), phase: 'runtime' };
     } finally {

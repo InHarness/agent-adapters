@@ -44,7 +44,7 @@ async function main() {
       case 'result':
         console.log(
           `\n[result] ${event.usage.inputTokens} in / ${event.usage.outputTokens} out` +
-            ` | contextSize=${event.contextSize}`,
+            ` | contextSize=${event.contextSize ?? '(no reading)'}`,
         );
         break;
       case 'error':

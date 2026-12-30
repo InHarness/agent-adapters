@@ -29,7 +29,7 @@ Codex is the most constrained of the four adapters: thread-based API, no native 
 ## Pinned version & TODO
 
 - **Dev**: `^0.120.0` (`package.json`)
-- **Peer**: `>=0.120.0`
+- **Peer**: `>=0.120.0 <0.121.0`
 - **TODO / things to watch**:
   - **Native MCP config from SDK** — currently `codex mcp add` is CLI-only. Watch release notes for a programmatic API; today we cannot inject `mcpServers` from `RuntimeExecuteParams`.
   - **First-class ask-user tool** — if Codex adds one, remove the "emits warning and ignores" branch for `onUserInput`.

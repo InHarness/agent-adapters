@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { addUsage, sumUsage, sumUsageFromEvents } from '../usage.js';
+import { addUsage, contextSize, sumUsage, sumUsageFromEvents } from '../usage.js';
 import type { UnifiedEvent, NormalizedMessage, UsageStats } from '../types.js';
 
 const noCacheA: UsageStats = { inputTokens: 100, outputTokens: 50 };
@@ -123,6 +123,26 @@ describe('sumUsage', () => {
   });
 });
 
+describe('contextSize(usage)', () => {
+  it('is the plain inputTokens + outputTokens of the given usage', () => {
+    expect(contextSize(noCacheA)).toBe(150);
+    expect(contextSize(ZERO)).toBe(0);
+  });
+
+  it('never adds the cache breakdown again: cache is already inside inputTokens', () => {
+    expect(contextSize(withCacheA)).toBe(100 + 50);
+    expect(contextSize(partialCache)).toBe(10 + 5);
+  });
+
+  it('over a sum of calls it is the sum, which is why it is not result.contextSize on claude-code', () => {
+    // Two calls of one turn: result.usage is their sum, while claude-code's
+    // result.contextSize is the last call alone.
+    const turnSum = sumUsage(noCacheA, noCacheB);
+    expect(contextSize(turnSum)).toBe(150 + 275);
+    expect(contextSize(turnSum)).not.toBe(contextSize(noCacheB));
+  });
+});
+
 describe('sumUsageFromEvents', () => {
   it('returns zero for an empty stream', () => {
     expect(sumUsageFromEvents([])).toEqual(ZERO);
@@ -147,7 +167,7 @@ describe('sumUsageFromEvents', () => {
   it('sums multiple result.usage entries (e.g. concatenated resume turns)', () => {
     const events: UnifiedEvent[] = [
       resultEvent(noCacheA),
-      { type: 'flush' },
+      { type: 'warning', message: 'between turns' },
       resultEvent(withCacheB),
     ];
     expect(sumUsageFromEvents(events)).toEqual({

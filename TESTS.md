@@ -114,6 +114,26 @@ To force-skip the Claude E2E suite (e.g. on CI without credentials):
 SKIP_CLAUDE_E2E=1 npm run test:e2e
 ```
 
+### Claude — live tests from the project commands
+
+An agent working through claude4spec runs live tests with two commands of `.claude4spec/config.json`. Both call `scripts/e2e-claude.mjs`:
+
+| Command | Runs | Limit |
+| --- | --- | --- |
+| `e2e-claude` | the tests matching `name`, at most 15 | 30 min |
+| `e2e-claude-full` | the whole claude-code suite on one model | 60 min |
+
+```bash
+node scripts/e2e-claude.mjs --model sonnet-5.6 --window 60000 --name 'compact-manual'
+node scripts/e2e-claude.mjs --model sonnet-5.6 --window 60000 --full
+```
+
+- **Models:** the newest and the previous alias of each family. The list is the `pattern` of the `model` parameter; update it together with `MODEL_ALIASES`.
+- **Exit codes:** `0` no failure and at least one pass, `1` a failure, `2` refused before any test ran (no match, too many matches, wrong arguments), `3` every test was INCONCLUSIVE.
+- **INCONCLUSIVE is not a pass.** The model did not meet the test's precondition. Run the test again or on another model.
+- **Environment:** the tests keep the Claude login and get no other key: `NPM_TOKEN`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY` and every variable of `.env` that is not a Claude login are blanked.
+- **Remote Run:** the commands do not work there. The container keeps the model login out of the environment of the agent's process.
+
 <!-- anchor: auc8ss61 -->
 ### Other adapters — pick a specific model
 

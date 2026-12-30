@@ -7,6 +7,7 @@ import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
   normalizeContentBlocks,
   normalizeAssistantMessage,
+  normalizeClaudeUsage,
   todoItemsFromTodoWriteInput,
   mergeTaskToolInputIntoSnapshot,
   extractAssignedTaskId,
@@ -198,6 +199,54 @@ describe('normalizeAssistantMessage', () => {
       { type: 'text', text: 'calling echo…' },
       { type: 'toolUse', toolUseId: 'tu_a', toolName: 'echo', input: { message: 'x' } },
     ]);
+  });
+});
+
+// normalizeClaudeUsage (A01 Per-capability consumption, M08 UsageStats): the SDK's
+// three additive input buckets roll into one `inputTokens`; the cache fields are
+// only a breakdown of it, never added a second time.
+describe('normalizeClaudeUsage', () => {
+  it('includes cache read and cache creation in inputTokens, without adding them again', () => {
+    const u = normalizeClaudeUsage({
+      input_tokens: 100,
+      cache_read_input_tokens: 2000,
+      cache_creation_input_tokens: 300,
+      output_tokens: 40,
+    });
+    expect(u).toEqual({
+      inputTokens: 2400,
+      outputTokens: 40,
+      cacheReadInputTokens: 2000,
+      cacheCreationInputTokens: 300,
+    });
+    // The breakdown is a subset of inputTokens, and the prompt+output total counts
+    // each token once.
+    expect(u!.cacheReadInputTokens! + u!.cacheCreationInputTokens!).toBeLessThanOrEqual(u!.inputTokens);
+    expect(u!.inputTokens + u!.outputTokens).toBe(2440);
+  });
+
+  it('leaves absent cache fields out', () => {
+    const u = normalizeClaudeUsage({ input_tokens: 10, output_tokens: 5 });
+    expect(u).toEqual({ inputTokens: 10, outputTokens: 5 });
+    expect('cacheReadInputTokens' in u!).toBe(false);
+    expect('cacheCreationInputTokens' in u!).toBe(false);
+
+    const readOnly = normalizeClaudeUsage({ input_tokens: 10, cache_read_input_tokens: 90, output_tokens: 5 });
+    expect(readOnly).toEqual({ inputTokens: 100, outputTokens: 5, cacheReadInputTokens: 90 });
+    expect('cacheCreationInputTokens' in readOnly!).toBe(false);
+  });
+
+  it('reads non-numeric fields as absent', () => {
+    expect(
+      normalizeClaudeUsage({ input_tokens: '10', output_tokens: null, cache_read_input_tokens: 'x' }),
+    ).toEqual({ inputTokens: 0, outputTokens: 0 });
+  });
+
+  it('gives undefined for non-object input', () => {
+    expect(normalizeClaudeUsage(undefined)).toBeUndefined();
+    expect(normalizeClaudeUsage(null)).toBeUndefined();
+    expect(normalizeClaudeUsage(42)).toBeUndefined();
+    expect(normalizeClaudeUsage('usage')).toBeUndefined();
   });
 });
 

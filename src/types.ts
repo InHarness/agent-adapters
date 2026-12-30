@@ -213,8 +213,11 @@ export type UnifiedEvent =
    * or `new Config(params)` (gemini). Consumers can diff this against their
    * `RuntimeExecuteParams` to see what the adapter kept, dropped, or overrode.
    *
-   * Secrets are redacted by key name (see `src/redact.ts`). Unknown custom
-   * fields whose names don't match the redaction regex are NOT filtered.
+   * Secrets are redacted by key name and value prefix (see `src/redact.ts`).
+   * On claude-code, values are also redacted by origin (M14,
+   * `redactByOrigin`): inherited host env, `custom_env`, MCP server env and
+   * headers show as `'[REDACTED]'` with their keys still visible, whatever
+   * the key or value prefix.
    *
    * `pathScope` (when path-scope was requested) is the runtime-resolved gate:
    * its `strength` ('hard' | 'soft' | 'none') is the enforcement this run
@@ -304,12 +307,15 @@ export type UnifiedEvent =
       output: string;
       rawMessages: NormalizedMessage[];
       /**
-       * USAGE BILLING TOKENS — token cost of THIS `execute()` call only
-       * (per-call delta). On a resumed session (`resumeSessionId`), this
-       * does NOT include prior turns' usage — every wrapped SDK reports
-       * per-call cost only. For Codex, where the underlying SDK reports
+       * USAGE BILLING TOKENS — token cost of THIS turn only (per-turn delta,
+       * never a running total). On claude-code it is the SDK's per-turn sum
+       * over the turn's model calls (billing), with the cache buckets inside
+       * `inputTokens`. On a resumed
+       * session (`resumeSessionId`), this does NOT include prior turns'
+       * usage — every wrapped SDK reports per-turn cost only (not
+       * session-cumulative). For Codex, where the underlying SDK reports
        * cumulative session usage in `turn.completed.usage`, the adapter
-       * subtracts the prior cumulative to recover per-call delta (see
+       * subtracts the prior cumulative to recover the per-turn delta (see
        * `RuntimeExecuteParams.priorUsage` and the codex-sdk skill quirk #9).
        *
        * Verified per @anthropic-ai/claude-agent-sdk cost-tracking docs
@@ -337,24 +343,53 @@ export type UnifiedEvent =
       usage: UsageStats;
       /**
        * USAGE CONTEXT WINDOW — total tokens occupying the model's context
-       * window after this turn. Equals `usage.inputTokens + usage.outputTokens`
-       * (also computable via `contextSize()` from the public API). Bounded by
-       * the model's window size (e.g. 400k for `gpt-5-codex`, 200k for
+       * window after this turn. Never a sum over model calls: only one call
+       * fills the window at a time.
+       *
+       * How it is counted, per adapter:
+       *   - claude-code (since 0.22.0): the prompt plus the final output of the
+       *     turn's LAST MAIN-SESSION model call (`parent_tool_use_id == null`;
+       *     subagent calls never set it). The input side (`inputTokens`, cache
+       *     included) comes from that call's `assistant` frame; the output side
+       *     (`outputTokens`) comes from that call's LAST `message_delta`. It is
+       *     therefore NOT `usage.inputTokens + usage.outputTokens` when the turn
+       *     made several calls, because `usage` is the turn's sum. After a
+       *     mid-turn auto-compaction the last call is one made after the
+       *     compaction, so the value shows the window as compacted at the end of
+       *     the turn. The value is `undefined` (no reading) when either frame of
+       *     that call is missing, and also when the turn has no main-session
+       *     call after its last compaction — never `0` and never the turn sum
+       *     `usage.inputTokens + usage.outputTokens`.
+       *   - codex, opencode, gemini: still computed from the turn's `usage`
+       *     (`usage.inputTokens + usage.outputTokens`, as `contextSize()` does).
+       *
+       * `undefined` means the adapter has no reading of the window for this
+       * turn; it is not conflated with billed tokens and is not `0`.
+       *
+       * `0` marks only a `result` carrying `localCommand` and is NEVER a
+       * reading (a model call always has a non-empty prompt) — see
+       * `localCommand` below.
+       *
+       * Bounded by the model's window size (e.g. 400k for `gpt-5-codex`, 200k for
        * `claude-sonnet-4.5`); see `MODEL_CONTEXT_WINDOWS` / `getModelContextWindow()`
        * for the per-model limit. Use this to render an IDE-style "X / 400k"
        * utilization bar.
        *
-       * Do NOT sum across turns — take the LAST turn's value. Each turn's
-       * `inputTokens` already includes the full conversation up to that
-       * turn (replayed system + history posted to the LLM); adding
-       * `outputTokens` (the assistant response just appended) gives the
-       * post-turn conversation size.
+       * RUN VALUE: the run's `contextSize` is the `contextSize` of the LAST
+       * `result` WITHOUT `localCommand` — never a sum across turns. A `result`
+       * carrying `localCommand`, of any value, leaves the run's `contextSize`
+       * unchanged. A run whose last `result` without `localCommand` has
+       * `contextSize` `undefined` has no window reading; it is not `0`. A
+       * call's `inputTokens` already includes the full
+       * conversation up to that call (replayed system + history posted to the
+       * LLM); adding `outputTokens` (the response just appended) gives the
+       * conversation size after it.
        *
-       * Distinct from `usage` (USAGE BILLING TOKENS) which is the per-call
-       * cost of THIS turn — see the `usage` JSDoc above for the full
-       * distinction.
+       * Distinct from `usage` (USAGE BILLING TOKENS), which is the cost of
+       * THIS turn (on claude-code a sum over its model calls) — see the
+       * `usage` JSDoc above for the full distinction.
        */
-      contextSize: number;
+      contextSize?: number;
       sessionId?: string;
       /**
        * Last known snapshot of the todo list at run end. `undefined` means the
@@ -379,6 +414,18 @@ export type UnifiedEvent =
        * not a failure.
        */
       backgroundTasks?: BackgroundTaskRef[];
+      /**
+       * LOCAL COMMAND TURN — present on the `result` of a turn that ran a local
+       * command with no model generation (today only `/compact`). Read its
+       * **presence**, never its value: whatever the value, such a `result` is
+       * **not a context-window reading** — today its `usage` is all zeros and its
+       * `contextSize` is `0`, so a consumer must not take it as the window's
+       * current fill. The run's `contextSize` is that of the last `result`
+       * WITHOUT `localCommand`, so such a `result` leaves it unchanged; it adds
+       * nothing to the billed sum either. `'compact'` is the only value today;
+       * the union may widen.
+       */
+      localCommand?: 'compact';
     }
   /**
    * Error surfaced from the adapter. `phase` distinguishes errors raised while
@@ -438,7 +485,54 @@ export type UnifiedEvent =
       mode?: 'form' | 'url';
       url?: string;
     }
-  | { type: 'flush' };
+  /**
+   * COMPACTION EVENTS — the engine's own context compaction, reported.
+   *
+   * These are ordinary **ordered** events, **not side-band** (`warning` is the
+   * only side-band event). They are **not a capability**: no
+   * `architectureCapabilities` flag, and an adapter whose engine does not report
+   * compaction emits none of them and no `warning`. Today only **claude-code**
+   * emits them, and only for the **main session** — compaction inside a subagent
+   * session is unmeasured.
+   *
+   * `compact_started` announces that a compaction is running. It carries no
+   * payload and is **optional**: a consumer must accept a `compact` with no
+   * `compact_started` before it.
+   */
+  | { type: 'compact_started' }
+  /**
+   * A completed compaction. Self-contained; one turn may carry several (an
+   * automatic compaction can fall in the middle of a tool loop and land between
+   * tool events). Optional fields: absent means **unknown**, not empty/zero.
+   */
+  | {
+      type: 'compact';
+      /** Every `/compact` is `'manual'` (including one sent in a technical turn); `'auto'` is the engine's automatic compaction. */
+      trigger: 'manual' | 'auto';
+      /** Tokens before compaction. Always present. */
+      preTokens: number;
+      /**
+       * Tokens after compaction. **Not** the context size after compaction — it
+       * leaves out the system prompt and the tools — and does not replace
+       * `result.contextSize`.
+       */
+      postTokens?: number;
+      /** Duration of the compaction in milliseconds. */
+      durationMs?: number;
+      /**
+       * The model's summary, stripped of analysis scaffolding and summary markers.
+       * It **never** contains a local transcript path. Absent means "unknown",
+       * not "empty".
+       */
+      summary?: string;
+    }
+  /**
+   * A failed compaction. Emitted **before the `result`** of its turn and
+   * **never** as an `error` event; a failed compaction yields at most one
+   * `compact_failed`. `error` is the engine's failure text when it reports one
+   * (absent = unknown).
+   */
+  | { type: 'compact_failed'; error?: string };
 
 // --- Architecture ---
 

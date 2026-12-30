@@ -1,0 +1,6 @@
+{"t":1,"kind":"start","variant":"precompact-blocked","prompt":"/compact","note":"/compact blocked by a project PreCompact hook: status compacting, status compact_result failed with compact_error, the replayed stdout, then the local-command result; no compact_boundary"}
+{"t":702,"kind":"frame","frame":{"type":"system","subtype":"init","session_id":"b14d6e2a-9c3f-4a85-8e07-5f1a2b3c4d5e","model":"claude-sonnet-4-6","cwd":"/tmp/probe-compaction-blocked","tools":["Bash","Read","Write"]}}
+{"t":715,"kind":"frame","frame":{"type":"system","subtype":"status","status":"compacting","session_id":"b14d6e2a-9c3f-4a85-8e07-5f1a2b3c4d5e"}}
+{"t":741,"kind":"frame","frame":{"type":"system","subtype":"status","status":null,"compact_result":"failed","compact_error":"PreCompact hook blocked compaction","session_id":"b14d6e2a-9c3f-4a85-8e07-5f1a2b3c4d5e"}}
+{"t":744,"kind":"frame","frame":{"type":"user","isReplay":true,"parent_tool_use_id":null,"session_id":"b14d6e2a-9c3f-4a85-8e07-5f1a2b3c4d5e","message":{"role":"user","content":[{"type":"text","text":"<local-command-stderr>Error: PreCompact hook blocked compaction</local-command-stderr>"}]}}}
+{"t":750,"kind":"frame","frame":{"type":"result","subtype":"success","result":"","local_command":"compact","num_turns":0,"session_id":"b14d6e2a-9c3f-4a85-8e07-5f1a2b3c4d5e","usage":{"input_tokens":0,"output_tokens":0}}}

@@ -23,7 +23,7 @@ import { AdapterInitError, AdapterTimeoutError, AdapterIdleTimeoutError, Adapter
 import { createIdleClock, createIdleHandle, observeIdle, type IdleHandle } from '../idle-clock.js';
 import { createRunCaps, capExpiryError } from '../run-caps.js';
 import { resolveModel } from '../models.js';
-import { redactSecrets } from '../redact.js';
+import { redactByOrigin, type OriginEntry } from '../redact.js';
 import { checkPeerSdkVersion } from '../sdk-version.js';
 import { materializeSkills, type MaterializedSkills, type MirroredSkills } from '../skills-tempdir.js';
 import { createImageWorkspace, inferMediaType, type ImageWorkspace } from '../images-tempdir.js';
@@ -233,6 +233,9 @@ export class OpencodeAdapter implements RuntimeAdapter {
     const config = { ...this._providerConfig, ...params.architectureConfig };
 
     const apiKey = (config.opencode_apiKey as string) ?? process.env.OPENROUTER_API_KEY;
+    // An apiKey inherited from the host environment is redacted by origin on the
+    // adapter_ready copy (M14), whatever its value prefix; the server keeps it.
+    const apiKeyFromEnv = config.opencode_apiKey == null;
     if (!apiKey) {
       yield {
         type: 'error',
@@ -317,8 +320,12 @@ export class OpencodeAdapter implements RuntimeAdapter {
 
     const port = getAvailablePort();
 
-    // Build MCP config from params — OpenCode only supports stdio-based servers
+    // Build MCP config from params — OpenCode only supports stdio-based servers.
+    // Each server's env is consumer-supplied, so its values are redacted by
+    // origin on the adapter_ready copy (M14); the config handed to the server
+    // keeps them.
     const mcpConfig: Record<string, unknown> = {};
+    const sdkConfigOrigins: OriginEntry[] = [];
     if (params.mcpServers) {
       for (const [name, serverConfig] of Object.entries(params.mcpServers)) {
         if (serverConfig.type && serverConfig.type !== 'stdio') {
@@ -331,6 +338,7 @@ export class OpencodeAdapter implements RuntimeAdapter {
           args: stdioConfig.args,
           env: stdioConfig.env,
         };
+        sdkConfigOrigins.push({ path: ['config', 'mcp', name, 'env'], origin: 'mcp_env' });
       }
     }
 
@@ -411,10 +419,14 @@ export class OpencodeAdapter implements RuntimeAdapter {
         opencodeConfig.mcp = mcpConfig;
       }
 
+      if (apiKeyFromEnv) {
+        sdkConfigOrigins.push({ path: ['config', 'provider', providerID, 'api'], origin: 'host_env' });
+      }
+
       yield {
         type: 'adapter_ready',
         adapter: 'opencode',
-        sdkConfig: redactSecrets({ port, config: opencodeConfig }),
+        sdkConfig: redactByOrigin({ port, config: opencodeConfig }, sdkConfigOrigins),
         ...(pathScope.requested ? { pathScope } : {}),
       };
 

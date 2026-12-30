@@ -3,6 +3,71 @@
 
 All notable changes to `@inharness-ai/agent-adapters` are documented here. Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows [SemVer](https://semver.org/).
 
+## [0.22.0] — 2026-12-30
+
+> **Breaking.** The `flush` event and the `StreamObserver.onFlush` callback are gone; claude-code reports the engine's context compaction through three new ordered events instead. Removing a `UnifiedEvent` variant is a change of the major class; under the 0.x rule (`0.N` → `0.N+1`) it moves the version from 0.21 to 0.22. The added events and the `localCommand` field are minor in themselves and ship in the same version.
+
+### Removed
+
+- **`UnifiedEvent` `{ type: 'flush' }`.** claude-code emitted it on the SDK's `compact_boundary`; it now emits `compact` there (see *Added*). No other adapter emitted it.
+- **`StreamObserver.onFlush`** and its `dispatchEvent` branch.
+- No alias and no deprecation period: the package status is `development-experimental`, so a superseded surface gets no fallback and its legacy code, tests and descriptions are removed in the same change. An exhaustive `switch` over `UnifiedEvent.type` must drop its `'flush'` arm and add the three compaction arms.
+
+### Added
+
+- **Compaction events** (ordered, not side-band, not a capability — no `architectureCapabilities` flag). Today only claude-code emits them, for the main session only:
+  - `{ type: 'compact_started' }` — no payload, optional: a `compact` may arrive with no `compact_started` before it. At most one per compaction: it opens a compaction, which stays open until its `compact`, its `compact_failed`, the turn's `result`, a terminal `error` (an `abort()`, the idle clock or an SDK error mid-compaction) or the end of the stream; a compaction closed by any of the last three yields neither `compact` nor `compact_failed`. A later compaction — in the same turn, or in the continuation turn after a held `result` (M17), which that turn's `result` closes — gets its own `compact_started`. The engine repeats `status: compacting` about every 30 s while it compacts; repeats within an open compaction yield nothing.
+  - Compaction events are never terminal: none of them ends a turn or the run, and the last non-`warning` event of a turn is still its `result`.
+  - `{ type: 'compact'; trigger: 'manual' | 'auto'; preTokens: number; postTokens?: number; durationMs?: number; summary?: string }` — one per completed compaction; a turn may carry several (an automatic compaction can land between tool events). Every `/compact` is `'manual'`. An absent optional field means unknown. `postTokens` is not the context size after compaction. `summary` is stripped of analysis scaffolding and summary markers and never contains a local transcript path.
+  - `{ type: 'compact_failed'; error?: string }` — emitted before the `result` of its turn, never as an `error` event, at most once per failed compaction.
+- **`result.localCommand?: 'compact'`** — present on the `result` of a turn that ran a local command with no model generation (today only `/compact`). Read its presence: such a `result` has all-zero `usage` and `contextSize` `0`, which is not a context-window reading; the run's `contextSize` is that of the last `result` without `localCommand`.
+- **`StreamObserver.onCompactStarted()`, `onCompact(event: CompactEventPayload)` and `onCompactFailed(error?: string)`**, dispatched by `dispatchEvent` / `observeStream`; `createConsoleObserver` logs them. The `CompactEventPayload` type is exported.
+- **claude-code registers a `PostCompact` hook** next to its existing hooks (`Stop`, `PreToolUse` and any hooks the consumer passed stay intact; no `PreCompact` hook is added). It is the preferred source of a `compact` event's `summary`; the synthetic compaction-summary `user` frame is the fallback.
+- **`redactByOrigin`** (internal helper in `src/redact.ts`, not part of the public entry point): redacts a copy of an `sdkConfig` by the origin of each value (host environment, `custom_env`, MCP server `env`, MCP server `headers`), keys kept, whatever the key or value prefix; `redactSecrets` still runs on top. Every adapter's `adapter_ready` uses it.
+- **`assertCompactionOrdering(events)`** in the exported testing toolkit (`@inharness-ai/agent-adapters/testing`). It asserts that every `compact_failed` comes before the `result` of its turn (compaction events are ordered, not side-band), and fails a second `compact_started` while a compaction is still open — opened by an earlier `compact_started` and not yet closed by a `compact`, a `compact_failed`, a `result` or a terminal `error` (a non-terminal `error` closes nothing); the failure names both indices. A `compact_started` after a close is accepted, including the continuation turn's after a held `result`. It accepts any number of `compact` events in one turn and a `compact` with no `compact_started` before it. `assertSimpleText`, `assertToolUse`, `assertThinking`, `assertMultiTurn` and the e2e stream helpers apply the same check.
+- **Conformance terminality is the last non-`warning` event.** The contract and e2e helpers check that the last non-`warning` event is the `result`; `warning` is the only side-band event and may trail it.
+- **claude-code e2e scenarios** `compact-manual` (plus an instruction leg), `compact-auto` (a low `CLAUDE_CODE_AUTO_COMPACT_WINDOW` through `custom_env`), `compact-failed` (a test `PreCompact` hook that blocks, and `/compact` in an empty session) and `compact-subagent-probe`, plus the claude-code `usage` leg (`contextSize` is the last main-session call, smaller than the turn sum) and the usage gate. They log measured values as `[L7-RECORD]` lines for the specification and assert the contract:
+  - `compact-manual` asserts at most one `compact_started` per compaction, however long it runs.
+  - `compact-failed` (empty session) asserts a `compact_failed` with a non-empty `error`.
+  - `compact-subagent-probe` is no longer a measurement only: when a subagent compacted, it asserts that no compaction event (`compact_started`, `compact`, `compact_failed`) appears on the main stream and that no `compact.summary` is the subagent's; when no subagent compacted, it skips with `no subagent compacted`.
+  - The usage gate is an assertion: `result.usage` equals the sum of the final usage of the turn's main-session calls.
+
+### Changed
+
+- **claude-code `result.contextSize` is the turn's last main-session model call (M08).** It is now the prompt plus the final output of the turn's last main-session call (`parent_tool_use_id == null`; subagent calls never set it), after a mid-turn auto-compaction a call made after it. The adapter merges a call's frames by the `stream_event` `message_start` that opens it, identified by `message.id`: the input side (cache included) comes from that call's `assistant` frame, the output side is the `output_tokens` of the call's last `message_delta` — the `assistant` frame's own `output_tokens` is the start-of-response count and is not used. It is no longer `usage.inputTokens + usage.outputTokens` of the turn sum, not even as a fallback. `contextSize` is `undefined` (no reading) when that call has no `message_delta` or no `assistant` frame, and also `undefined` — before this change `0` — when the turn has no main-session call after its last compaction. **Breaking for TypeScript consumers:** `result.contextSize` is now optional in the type (`contextSize?: number`); code that reads it as a `number` must handle `undefined`. `0` remains only on a `localCommand` result. `result.usage` stays the per-turn sum (billing). The run's `contextSize` is that of the last `result` without `localCommand`; a `localCommand` result's `contextSize` `0` is not a reading. The `contextSize(usage)` helper is unchanged and documented as a plain sum over the given usage. JSDoc and README updated.
+- **claude-code `adapter_ready.sdkConfig` is redacted by origin (M14).** Every value of `options.env` inherited from the host environment and every `custom_env` value is `[REDACTED]` whatever its key or value prefix; MCP server `env` and `headers` values likewise; the keys stay visible. Only the values the adapter pinned itself stay in clear — `CLAUDE_CODE_ENABLE_TODO_TOOLS`, `CLAUDE_CODE_DISABLE_CRON` and `ANTHROPIC_BASE_URL` from `ollama_baseUrl` — and only while `custom_env` did not override them: an adapter value that a `custom_env` entry replaced (`CLAUDE_CODE_ENABLE_TODO_TOOLS`) is the consumer's and is redacted. `CLAUDE_CODE_DISABLE_CRON` is merged last, so it stays `1` and in clear even with a `custom_env` entry for it. The merge order of `options.env` is unchanged (`process.env` → `ollama_baseUrl` → `CLAUDE_CODE_ENABLE_TODO_TOOLS` → `custom_env` → `CLAUDE_CODE_DISABLE_CRON`). Only the `adapter_ready` copy is redacted — the options handed to the SDK are unchanged.
+- **claude-code ignores a `system` `init` that arrives mid-run** (the engine re-announcing its session, as in a `/compact` turn): once the run knows its session, a later init changes no reported state.
+
+### Fixed
+
+- **claude-code: a repeated `status: compacting` no longer yields a repeated `compact_started`.** The engine re-sends the `compacting` status about every 30 s while a compaction runs (measured: 2 frames on a 55 s compaction, 8 on a 238 s one); only the first frame of a compaction yields `compact_started` (see *Added*).
+- **claude-code: the output side of `contextSize` is the call's final output.** It is the `output_tokens` of the last main-session call's last `message_delta`, no longer the start-of-response count carried by the `assistant` frame (see *Changed*).
+- **claude-code: `compact_failed` on an empty session carries its `error`.** `/compact` in an empty session yields `compact_failed { error }` with the engine's message from the status frame's `compact_error`, then `result { localCommand: 'compact' }`. The fixture `src/adapters/__fixtures__/claude-code-compaction/empty-session-compact.jsonl` was re-recorded to the frame order measured live (status `compacting`, the `PreCompact` hook, status `null` with `compact_result: failed` and `compact_error`, a `system` `init`, an `assistant` frame, the local-command `result`).
+- **claude-code: `isSynthetic` / `isReplay` `user` frames no longer leak into `result.rawMessages`.** The synthetic compaction-summary frame (`isSynthetic: true`) and the replay of a local command's output (`isReplay: true`, e.g. `/compact`'s stdout/stderr) are not part of the conversation: they produce no `rawMessages` entry and no event. The synthetic frame's text is used only as the fallback `summary` of a `compact`.
+- **opencode `adapter_ready.sdkConfig` redacts MCP server env and the inherited `OPENROUTER_API_KEY` by origin (M14).** The values of every `config.mcp.<server>.env` entry are now `[REDACTED]` whatever their key or value prefix; the keys stay visible. When no `opencode_apiKey` is configured, the provider key inherited from the host `OPENROUTER_API_KEY` (`config.provider.<providerID>.api`) is `[REDACTED]` as a host-environment value, whatever its prefix — before, only an `sk-`/`sk_` prefix hid it. Only the `adapter_ready` copy is redacted — the config handed to `createOpencode` is unchanged.
+- **gemini `adapter_ready.sdkConfig` redacts MCP server env and headers by origin (M14).** The values of the stdio servers' `env` and the SSE/HTTP servers' `headers` in `mcpServers` (the `MCPServerConfig` instances built by `mapMcpServersToGemini`) are now `[REDACTED]` whatever their key or value prefix; the keys stay visible. Only the `adapter_ready` copy is redacted — the params handed to `new Config(...)` are unchanged.
+- **codex `adapter_ready.sdkConfig` redacts an inherited `OPENAI_API_KEY` by origin (M14).** When the config names no `codex_apiKey`, `codexOptions.apiKey` is inherited from the host's `OPENAI_API_KEY`; that value is now `[REDACTED]` by origin whatever its prefix (before, only the key-name layer of `redactSecrets` hid it), and the `apiKey` key stays visible. Only the `adapter_ready` copy is redacted — the options handed to `new Codex(...)` are unchanged. codex carries no `custom_env` values and no MCP server env/headers values: `mcpServers` is ignored with a warning.
+
+### codex, opencode, gemini (A02–A04)
+
+These three adapters need no other change in this release. Their engines report no compaction to the adapter, so they emit no `compact_started`, `compact` or `compact_failed` and no `warning` about it (compaction events report the engine's own work and are not a capability). They never emitted `flush`. All three got redaction by origin of `adapter_ready.sdkConfig` (the *Fixed* entries above), each with unit tests.
+
+### Verified against
+
+`@anthropic-ai/claude-agent-sdk` 0.3.358 / CLI 2.1.358 (dev-pin `^0.3.358`, unchanged; peer range `>=0.3.0 <0.4.0` and `PEER_SDK_RANGES` unchanged), on 2026-12-30. Offline: `npm run typecheck`, `npm run typecheck:e2e`, `npm run build` and `npm test` pass. The compaction behaviour is covered by unit tests that replay recorded-shape frames (`src/adapters/__fixtures__/claude-code-compaction/*.jsonl`).
+
+Live, on 2026-12-30, on SDK 0.3.358 / CLI 2.1.358 under Claude account login, in two runs:
+
+- **Measurement**, before the last fixes, on 13 models: the evidence for the repeated `compact_started` on a long compaction, the start-of-response output side of `contextSize`, the empty-session `compact_failed` frame order and its `error`, and the absence of any main-stream frame for a subagent's compaction.
+- **Verification** of the released code: 8 claude-code e2e tests (usage readability, `contextSize` and the usage gate, `compact-manual` with and without instructions, `compact-auto`, both `compact-failed` scenarios, `compact-subagent-probe`) on sonnet-4.6, opus-5, opus-5.6 and haiku-4.5 — 32 of 32 passed, none skipped.
+
+Not verified live:
+
+- `contextSize: undefined` (no complete main-session call, or none after the turn's last compaction) is covered by unit tests only.
+- The floor under an API key (carried over from 0.21.1): the 400 on the old pin was not reproduced under account login; under an API key it stays unverified.
+
+[0.22.0]: https://github.com/InHarness/agent-adapters/compare/v0.21.1...v0.22.0
+
 ## [0.21.1] — 2026-12-29
 
 ### Added

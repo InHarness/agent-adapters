@@ -27,7 +27,7 @@ import { AdapterInitError, AdapterTimeoutError, AdapterIdleTimeoutError, Adapter
 import { createIdleClock, createIdleHandle, observeIdle, type IdleHandle } from '../idle-clock.js';
 import { createRunCaps, capExpiryError } from '../run-caps.js';
 import { resolveModel } from '../models.js';
-import { redactSecrets } from '../redact.js';
+import { redactByOrigin, type OriginEntry } from '../redact.js';
 import { checkPeerSdkVersion } from '../sdk-version.js';
 import { subtractUsage } from '../usage.js';
 import { materializeSkills, type MaterializedSkills, type MirroredSkills } from '../skills-tempdir.js';
@@ -220,6 +220,9 @@ export class CodexAdapter implements RuntimeAdapter {
     const config = { ...this._providerConfig, ...params.architectureConfig };
 
     const apiKey = (config.codex_apiKey as string) ?? process.env.OPENAI_API_KEY;
+    // The key is inherited from the host environment when the config does not
+    // name one (the `??` above fell through to OPENAI_API_KEY).
+    const apiKeyFromEnv = config.codex_apiKey == null;
     // No api key? Fall through and let the Codex CLI resolve auth from
     // ~/.codex/auth.json (set by `codex login` for ChatGPT OAuth).
 
@@ -383,11 +386,19 @@ export class CodexAdapter implements RuntimeAdapter {
     yield {
       type: 'adapter_ready',
       adapter: 'codex',
-      sdkConfig: redactSecrets({
-        codexOptions,
-        threadOptions,
-        ...(params.resumeSessionId ? { resumeSessionId: params.resumeSessionId } : {}),
-      }),
+      // M14: an apiKey inherited from host OPENAI_API_KEY is redacted by origin,
+      // whatever its key or value prefix. codex carries no custom_env values and
+      // no MCP env/headers (mcpServers is ignored above).
+      sdkConfig: redactByOrigin(
+        {
+          codexOptions,
+          threadOptions,
+          ...(params.resumeSessionId ? { resumeSessionId: params.resumeSessionId } : {}),
+        },
+        apiKeyFromEnv
+          ? ([{ path: ['codexOptions', 'apiKey'], origin: 'host_env' }] satisfies OriginEntry[])
+          : [],
+      ),
       ...(pathScope.requested ? { pathScope } : {}),
     };
 

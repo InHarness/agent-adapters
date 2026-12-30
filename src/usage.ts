@@ -54,17 +54,23 @@ export function sumUsage(...stats: UsageStats[]): UsageStats {
 }
 
 /**
- * USAGE CONTEXT WINDOW — number of tokens occupying the model's context
- * window after THIS turn. Use the LAST turn's `result.usage`, NOT a sum
- * across turns.
+ * `inputTokens + outputTokens` of the given `UsageStats` — a plain sum over
+ * whatever usage you pass in, nothing more.
  *
- * Compare against the model's context window (e.g. 400_000 for `gpt-5-codex`,
- * 200_000 for `claude-sonnet-4.5`) to get utilization percentage. The
- * value is also exposed directly on the `result` event as `contextSize` —
- * this helper exists for callers who only kept `UsageStats` from elsewhere.
+ * It is an estimate of the context window only when the usage describes ONE
+ * model call. It is NOT the same as `result.contextSize` on claude-code (since
+ * 0.22.0): there `result.usage` is the sum over the turn's model calls, while
+ * `result.contextSize` is `inputTokens + outputTokens` of the turn's last
+ * main-session call. Read `result.contextSize` directly instead; for the run's
+ * value take the last `result` WITHOUT `localCommand`. On codex, opencode and
+ * gemini `result.contextSize` is still computed from the turn's usage, so this
+ * helper gives the same number there.
  *
- * IMPORTANT — this is distinct from USAGE BILLING TOKENS (the per-call
- * billing cost in `result.usage`):
+ * Never pass a sum across turns — that is billing, not a window size.
+ *
+ * IMPORTANT — this is distinct from USAGE BILLING TOKENS (the per-turn
+ * billing cost in `result.usage`; on claude-code a sum over the turn's model
+ * calls):
  *   - context window (this helper): grows by the size of each new exchange
  *     (user prompt + assistant response — typically tens to hundreds of
  *     tokens per turn). Bounded by the model's window — when full, the
@@ -74,12 +80,11 @@ export function sumUsage(...stats: UsageStats[]): UsageStats {
  *     Unbounded — every resumed call re-bills the history (at a cache-
  *     discounted rate for OpenAI/Anthropic prompt caches).
  *
- * Why `inputTokens + outputTokens` works across all four adapters: every
- * wrapped SDK reports `inputTokens` as "context posted to LLM on this turn"
- * (cache reads are a sub-field, not separate). For Codex, where the SDK
- * reports session-cumulative and the adapter subtracts to per-call delta,
- * the same identity holds after subtraction. Adding `outputTokens` (the
- * assistant response just appended) yields the post-turn conversation size.
+ * Why `inputTokens + outputTokens` of one call is its window size: every
+ * wrapped SDK reports `inputTokens` as "context posted to the LLM" (cache
+ * reads and writes are a sub-field, not separate — on claude-code they are
+ * inside `inputTokens`). Adding `outputTokens` (the response just appended)
+ * yields the conversation size after that call.
  */
 export function contextSize(usage: UsageStats): number {
   return usage.inputTokens + usage.outputTokens;
@@ -97,7 +102,8 @@ export function contextSize(usage: UsageStats): number {
  * reports cumulative session usage (codex) subtract to a per-call delta before
  * emitting, so the identity holds there too.
  *
- * Do NOT use this for context-window size — take the LAST result's `contextSize`.
+ * Do NOT use this for context-window size — take the `contextSize` of the last
+ * result without `localCommand` (a `localCommand` result's `0` is not a reading).
  */
 export function sumUsageFromEvents(events: UnifiedEvent[]): UsageStats {
   return events.reduce<UsageStats>(

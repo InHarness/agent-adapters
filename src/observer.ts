@@ -4,6 +4,12 @@
 import type { UnifiedEvent, NormalizedMessage, UsageStats } from './types.js';
 
 /**
+ * Payload of a completed compaction as handed to {@link StreamObserver.onCompact}:
+ * the `compact` variant of {@link UnifiedEvent} without its `type` tag.
+ */
+export type CompactEventPayload = Omit<Extract<UnifiedEvent, { type: 'compact' }>, 'type'>;
+
+/**
  * Observer interface for processing UnifiedEvent streams.
  * Implement any subset of methods to react to specific event types.
  *
@@ -24,13 +30,34 @@ export interface StreamObserver {
   onSubagentStarted?(taskId: string, description: string, toolUseId: string): void;
   onSubagentProgress?(taskId: string, description: string, lastToolName?: string): void;
   onSubagentCompleted?(taskId: string, status: string, summary?: string, usage?: unknown): void;
-  onFlush?(): void;
   onResult?(output: string, rawMessages: NormalizedMessage[], usage: UsageStats, sessionId?: string): void;
   onError?(error: Error): void;
   /**
+   * Called on `compact_started`: a compaction is running. Optional in the
+   * stream — a `compact` may arrive without it.
+   */
+  onCompactStarted?(): void;
+  /**
+   * Called on each `compact` event (a turn may carry several). `preTokens` is
+   * always present; an absent optional field means "unknown". `postTokens` is
+   * not the context size after compaction.
+   */
+  onCompact?(event: CompactEventPayload): void;
+  /**
+   * Called on `compact_failed`, which precedes the turn's `result` and is never
+   * an `error` event. `error` is the engine's failure text when it reports one.
+   */
+  onCompactFailed?(error?: string): void;
+  /**
    * Called once per `run()` when the adapter has built its SDK-native config
    * and is about to make the first SDK call. `sdkConfig` is adapter-specific
-   * (secrets redacted by key name — see `src/redact.ts`).
+   * and safe to log: secrets are redacted by key name and value prefix
+   * (`redactSecrets`) and, on every adapter, by origin (`redactByOrigin`) — the
+   * values of inherited host-environment variables, `custom_env`, and every MCP
+   * server's `env` and `headers` are `'[REDACTED]'` with their keys still
+   * visible, while values the adapter sets itself (constants, values from typed
+   * options) stay in clear unless `custom_env` overrides them. See
+   * `src/redact.ts`.
    */
   onAdapterReady?(adapter: string, sdkConfig: Record<string, unknown>): void;
 }
@@ -74,9 +101,6 @@ export function dispatchEvent(event: UnifiedEvent, observers: StreamObserver[]):
       case 'subagent_completed':
         observer.onSubagentCompleted?.(event.taskId, event.status, event.summary, event.usage);
         break;
-      case 'flush':
-        observer.onFlush?.();
-        break;
       case 'result':
         observer.onResult?.(event.output, event.rawMessages, event.usage, event.sessionId);
         break;
@@ -85,6 +109,17 @@ export function dispatchEvent(event: UnifiedEvent, observers: StreamObserver[]):
         break;
       case 'adapter_ready':
         observer.onAdapterReady?.(event.adapter, event.sdkConfig);
+        break;
+      case 'compact_started':
+        observer.onCompactStarted?.();
+        break;
+      case 'compact': {
+        const { type: _type, ...payload } = event;
+        observer.onCompact?.(payload);
+        break;
+      }
+      case 'compact_failed':
+        observer.onCompactFailed?.(event.error);
         break;
     }
   }
@@ -293,6 +328,17 @@ export function createConsoleObserver(options: ConsoleObserverOptions = {}): Str
     },
     onError(error) {
       write(`\n${paint(ANSI.red, `[error] ${error.message}`)}\n`);
+    },
+    onCompactStarted() {
+      write(`\n${paint(ANSI.dim, '[compact] started')}\n`);
+    },
+    onCompact(event) {
+      const after = event.postTokens !== undefined ? ` → ${event.postTokens}` : '';
+      write(`\n${paint(ANSI.dim, `[compact] ${event.trigger} ${event.preTokens}${after} tokens`)}\n`);
+    },
+    onCompactFailed(error) {
+      const tail = error ? `: ${error}` : '';
+      write(`\n${paint(ANSI.red, `[compact failed]${tail}`)}\n`);
     },
     onAdapterReady(adapter, sdkConfig) {
       if (!showAdapterReady) return;

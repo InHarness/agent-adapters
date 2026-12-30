@@ -40,7 +40,8 @@ async function runTurn(params: {
   text: string;
   sessionId?: string;
   usage: UsageStats;
-  contextSize: number;
+  /** `undefined` = no window reading for this turn (never conflated with 0). */
+  contextSize: number | undefined;
 }> {
   const adapter = createAdapter('claude-code');
 
@@ -54,7 +55,7 @@ async function runTurn(params: {
   let text = '';
   let sessionId: string | undefined;
   let usage: UsageStats = { inputTokens: 0, outputTokens: 0 };
-  let contextSize = 0;
+  let contextSize: number | undefined;
 
   for await (const event of adapter.execute({
     prompt: params.prompt,
@@ -96,7 +97,9 @@ async function runTurn(params: {
   console.log(
     `per-call BILLING:   in=${usage.inputTokens} (fresh=${fresh}, cacheRead=${cached}, cacheWrite=${cacheWrites}) out=${usage.outputTokens}`,
   );
-  console.log(`CONTEXT WINDOW after this turn: ${contextSize} tokens`);
+  console.log(
+    `CONTEXT WINDOW after this turn: ${contextSize === undefined ? '(no reading)' : `${contextSize} tokens`}`,
+  );
 
   return { text, sessionId, usage, contextSize };
 }
@@ -144,6 +147,8 @@ async function main() {
 
   const window = getModelContextWindow('claude-code', MODEL) ?? 200_000;
   const pct = (n: number): string => `${((n / window) * 100).toFixed(2)}%`;
+  const fmtWindow = (n: number | undefined): string =>
+    n === undefined ? '(no reading)' : `${n.toLocaleString()} (${pct(n)} of window)`;
 
   console.log('\n=== summary ===');
   console.log('USAGE BILLING TOKENS — what Anthropic bills you:');
@@ -154,10 +159,10 @@ async function main() {
     `\nUSAGE CONTEXT WINDOW — tokens in the model's window (cap ${window.toLocaleString()}):`,
   );
   console.log(
-    `  after turn 1: ${turn1.contextSize.toLocaleString()} (${pct(turn1.contextSize)} of window)`,
+    `  after turn 1: ${fmtWindow(turn1.contextSize)}`,
   );
   console.log(
-    `  after turn 2: ${turn2.contextSize.toLocaleString()} (${pct(turn2.contextSize)} of window)`,
+    `  after turn 2: ${fmtWindow(turn2.contextSize)}`,
   );
   console.log(
     '  ↑ grows by ~size of the new exchange each turn (tens to hundreds of tokens),',

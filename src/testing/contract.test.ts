@@ -6,6 +6,7 @@ import {
   assertThinking,
   assertMultiTurn,
   assertSubagentLifecycle,
+  assertCompactionOrdering,
 } from './contract.js';
 import type { UnifiedEvent, NormalizedMessage } from '../types.js';
 
@@ -45,7 +46,7 @@ describe('contract assertions with MockAdapter', () => {
     // `warning` is side-band and may legitimately follow the terminal `result`: the
     // background-task hold raises one from a timer callback, which by construction
     // fires after the last result of the run (M17). "Result is terminal" means last
-    // non-`warning`, non-`flush` event.
+    // non-`warning` event — `warning` is the only side-band event (M01).
     const events: UnifiedEvent[] = [
       { type: 'text_delta', text: 'Hello world', isSubagent: false },
       { type: 'assistant_message', message: assistantMsg },
@@ -60,6 +61,26 @@ describe('contract assertions with MockAdapter', () => {
       'a trailing warning must not read as a non-terminal stream',
     ).toBe(true);
     expect(result.passed).toBe(true);
+  });
+
+  it('assertSimpleText still fails when a non-warning event follows the result', async () => {
+    // Only `warning` is exempt: an ordered event after the `result` (here a compaction
+    // event, which is ordered and not side-band) makes the stream non-terminal, even
+    // when a warning trails it.
+    const events: UnifiedEvent[] = [
+      { type: 'text_delta', text: 'Hello world', isSubagent: false },
+      { type: 'assistant_message', message: assistantMsg },
+      { type: 'result', output: 'Hello world', rawMessages: [assistantMsg], usage: { inputTokens: 10, outputTokens: 5 }, contextSize: 15 },
+      { type: 'compact', trigger: 'auto', preTokens: 1000 },
+      { type: 'warning', message: 'trailing' },
+    ];
+
+    const mock = new MockAdapter('test', events);
+    const result = await assertSimpleText(mock.execute(createTestParams()));
+    const terminal = result.assertions.find((a) => a.name === 'result is terminal event');
+    expect(terminal?.passed).toBe(false);
+    expect(terminal?.message).toContain('Last non-warning event is compact, expected result');
+    expect(result.passed).toBe(false);
   });
 
   it('assertToolUse passes with tool events', async () => {
@@ -106,6 +127,172 @@ describe('contract assertions with MockAdapter', () => {
   });
 });
 
+describe('compaction ordering (M12)', () => {
+  const result: UnifiedEvent = {
+    type: 'result',
+    output: 'Hello world',
+    rawMessages: [assistantMsg],
+    usage: { inputTokens: 10, outputTokens: 5 },
+    contextSize: 15,
+  };
+  const head: UnifiedEvent[] = [
+    { type: 'text_delta', text: 'Hello world', isSubagent: false },
+    { type: 'assistant_message', message: assistantMsg },
+  ];
+  const orderingName = 'compact_failed precedes the result of its turn';
+
+  it('fails a compact_failed that comes after the result of its turn, with a specific message', async () => {
+    const events: UnifiedEvent[] = [...head, result, { type: 'compact_failed', error: 'boom' }];
+
+    const direct = assertCompactionOrdering(events);
+    expect(direct.passed).toBe(false);
+    const a = direct.assertions.find((x) => x.name === orderingName);
+    expect(a?.passed).toBe(false);
+    expect(a?.message).toContain('compact_failed at index 3 comes after the result of its turn');
+
+    const viaStream = await assertSimpleText(new MockAdapter('test', events).execute(createTestParams()));
+    expect(viaStream.passed).toBe(false);
+    expect(viaStream.assertions.find((x) => x.name === orderingName)?.passed).toBe(false);
+  });
+
+  it('fails a compact_failed with no result after it, saying the stream has no result', () => {
+    const events: UnifiedEvent[] = [...head, { type: 'compact_failed', error: 'boom' }];
+
+    const a = assertCompactionOrdering(events).assertions.find((x) => x.name === orderingName);
+    expect(a?.passed).toBe(false);
+    expect(a?.message).toContain('compact_failed at index 2 has no result after it');
+    expect(a?.message).toContain('stream has no result and does not end on an error');
+    expect(a?.message).not.toContain('index -1');
+  });
+
+  it('passes a compact_failed that precedes the result', async () => {
+    const events: UnifiedEvent[] = [...head, { type: 'compact_started' }, { type: 'compact_failed' }, result];
+
+    expect(assertCompactionOrdering(events).passed).toBe(true);
+    const viaStream = await assertSimpleText(new MockAdapter('test', events).execute(createTestParams()));
+    expect(viaStream.passed).toBe(true);
+  });
+
+  it('passes two compact events in one turn', async () => {
+    const events: UnifiedEvent[] = [
+      { type: 'tool_use', toolName: 'Read', toolUseId: 'tu_1', input: {}, isSubagent: false },
+      { type: 'compact_started' },
+      { type: 'compact', trigger: 'auto', preTokens: 150000, postTokens: 20000 },
+      { type: 'tool_result', toolUseId: 'tu_1', summary: 'file' },
+      { type: 'compact_started' },
+      { type: 'compact', trigger: 'auto', preTokens: 140000 },
+      ...head,
+      result,
+    ];
+
+    expect(assertCompactionOrdering(events).passed).toBe(true);
+    const viaStream = await assertSimpleText(new MockAdapter('test', events).execute(createTestParams()));
+    expect(viaStream.passed).toBe(true);
+  });
+
+  it('passes a compact with no compact_started before it', async () => {
+    const events: UnifiedEvent[] = [{ type: 'compact', trigger: 'manual', preTokens: 5000 }, ...head, result];
+
+    expect(assertCompactionOrdering(events).passed).toBe(true);
+    const viaStream = await assertSimpleText(new MockAdapter('test', events).execute(createTestParams()));
+    expect(viaStream.passed).toBe(true);
+  });
+
+  const reopenName = 'at most one compact_started per open compaction';
+
+  it('fails a second compact_started while the compaction is still open, naming both indices', async () => {
+    const events: UnifiedEvent[] = [
+      { type: 'compact_started' },
+      { type: 'compact_started' },
+      { type: 'compact', trigger: 'auto', preTokens: 150000 },
+      ...head,
+      result,
+    ];
+
+    const direct = assertCompactionOrdering(events);
+    expect(direct.passed).toBe(false);
+    const a = direct.assertions.find((x) => x.name === reopenName);
+    expect(a?.passed).toBe(false);
+    expect(a?.message).toContain('compact_started at index 1');
+    expect(a?.message).toContain('compact_started at index 0 was still open');
+
+    const viaStream = await assertSimpleText(new MockAdapter('test', events).execute(createTestParams()));
+    expect(viaStream.passed).toBe(false);
+    expect(viaStream.assertions.find((x) => x.name === reopenName)?.passed).toBe(false);
+  });
+
+  it('passes a compact_started after the previous compaction closed at its compact', async () => {
+    const events: UnifiedEvent[] = [
+      { type: 'compact_started' },
+      { type: 'compact', trigger: 'auto', preTokens: 150000 },
+      { type: 'compact_started' },
+      { type: 'compact', trigger: 'auto', preTokens: 140000 },
+      ...head,
+      result,
+    ];
+
+    expect(assertCompactionOrdering(events).passed).toBe(true);
+    const viaStream = await assertSimpleText(new MockAdapter('test', events).execute(createTestParams()));
+    expect(viaStream.passed).toBe(true);
+  });
+
+  it('passes a continuation turn\'s compact_started after a held result closed the compaction', () => {
+    const held: UnifiedEvent = {
+      ...(result as Extract<UnifiedEvent, { type: 'result' }>),
+      backgroundTasks: [{ taskId: 'bg-1', taskType: 'shell' }],
+    };
+    const events: UnifiedEvent[] = [
+      { type: 'compact_started' },
+      ...head,
+      held,
+      { type: 'compact_started' },
+      { type: 'compact', trigger: 'auto', preTokens: 150000 },
+      ...head,
+      result,
+    ];
+
+    const direct = assertCompactionOrdering(events);
+    expect(direct.assertions.filter((a) => !a.passed)).toEqual([]);
+    expect(direct.passed).toBe(true);
+  });
+
+  it('passes a compaction closed by the terminal error with no compact', () => {
+    const events: UnifiedEvent[] = [
+      ...head,
+      { type: 'compact_started' },
+      { type: 'error', error: new Error('terminal'), phase: 'runtime' },
+    ];
+
+    const direct = assertCompactionOrdering(events);
+    expect(direct.assertions.filter((a) => !a.passed)).toEqual([]);
+    expect(direct.passed).toBe(true);
+  });
+
+  it('passes a stream that ends right after compact_started', () => {
+    const events: UnifiedEvent[] = [...head, { type: 'compact_started' }];
+
+    const direct = assertCompactionOrdering(events);
+    expect(direct.assertions.filter((a) => !a.passed)).toEqual([]);
+    expect(direct.passed).toBe(true);
+  });
+
+  it('fails a second compact_started after a non-terminal error, which closes nothing', () => {
+    const events: UnifiedEvent[] = [
+      { type: 'compact_started' },
+      { type: 'error', error: new Error('non-fatal hiccup'), phase: 'runtime' },
+      { type: 'compact_started' },
+      { type: 'compact', trigger: 'auto', preTokens: 150000 },
+      ...head,
+      result,
+    ];
+
+    const a = assertCompactionOrdering(events).assertions.find((x) => x.name === reopenName);
+    expect(a?.passed).toBe(false);
+    expect(a?.message).toContain('compact_started at index 2');
+    expect(a?.message).toContain('compact_started at index 0 was still open');
+  });
+});
+
 describe('assertSubagentLifecycle', () => {
   it('anchors "nothing after the terminal error" on the LAST error, not the first', () => {
     // `error` is not always terminal: claude-code yields one when a consumer's
@@ -123,7 +310,7 @@ describe('assertSubagentLifecycle', () => {
     expect(result.passed).toBe(true);
   });
 
-  it('still fails a flush that lands after the terminal error', () => {
+  it('still fails a subagent_completed that lands after the terminal error', () => {
     const events: UnifiedEvent[] = [
       { type: 'subagent_started', taskId: 's-1', description: 'work' },
       { type: 'error', error: new Error('terminal'), phase: 'runtime' },

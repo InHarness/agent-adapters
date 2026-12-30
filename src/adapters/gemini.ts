@@ -22,7 +22,7 @@ import { AdapterInitError, AdapterTimeoutError, AdapterIdleTimeoutError, Adapter
 import { createIdleClock, createIdleHandle, observeIdle, type IdleHandle } from '../idle-clock.js';
 import { createRunCaps, capExpiryError } from '../run-caps.js';
 import { resolveModel } from '../models.js';
-import { redactSecrets } from '../redact.js';
+import { redactByOrigin, type OriginEntry } from '../redact.js';
 import { checkPeerSdkVersion } from '../sdk-version.js';
 import { materializeSkills, type MaterializedSkills } from '../skills-tempdir.js';
 import { inferMediaType, readImageAsBase64 } from '../images-tempdir.js';
@@ -604,7 +604,16 @@ export class GeminiAdapter implements RuntimeAdapter {
     yield {
       type: 'adapter_ready',
       adapter: 'gemini',
-      sdkConfig: redactSecrets(geminiConfigParams),
+      // M14: every mapped MCP server's env and headers are consumer-supplied,
+      // so their values are redacted by origin on this copy (keys stay
+      // visible). geminiConfigParams handed to GeminiConfig below is untouched.
+      sdkConfig: redactByOrigin(
+        geminiConfigParams,
+        Object.keys(mappedMcpServers).flatMap((name): OriginEntry[] => [
+          { path: ['mcpServers', name, 'env'], origin: 'mcp_env' },
+          { path: ['mcpServers', name, 'headers'], origin: 'mcp_headers' },
+        ]),
+      ),
       ...(pathScope.requested ? { pathScope } : {}),
     };
 

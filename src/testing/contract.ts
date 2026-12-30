@@ -18,6 +18,94 @@ function assert(name: string, condition: boolean, message?: string): ContractAss
   return { name, passed: condition, message: condition ? undefined : message };
 }
 
+/**
+ * Compaction ordering assertions (M01, M12), shared by every stream validator.
+ *
+ * Compaction events are ORDERED, not side-band: unlike `warning`, their position
+ * carries meaning. Two ordering obligations are asserted:
+ *
+ *   1. Every `compact_failed` precedes the `result` of its turn — a `compact_failed`
+ *      is never left after the turn's `result` (and is never an `error` event). Each
+ *      `compact_failed` is read as belonging to the turn whose `result` comes next;
+ *      one with no later `result` is a violation, unless the run ended on a terminal
+ *      `error` after it (a turn that ends on an error has no `result` to precede).
+ *   2. At most one `compact_started` per open compaction. A `compact_started` opens a
+ *      compaction; it stays open until its `compact`, its `compact_failed`, the turn's
+ *      `result`, the terminal `error` (the LAST `error` of the run with no `result`
+ *      after it — a non-terminal `error` closes nothing) or the end of the stream. A second `compact_started`
+ *      while one is open is a violation. A `compact_started` after a close is accepted,
+ *      including the continuation turn's after a held `result` (one carrying
+ *      `backgroundTasks`).
+ *
+ * Compaction events never mark the end of a turn or of a run: the terminality checks
+ * read the last non-`warning` event and do not consult them.
+ *
+ * Deliberately NOT asserted, because the contract permits them:
+ *   - any number of `compact` events in one turn (an auto-compaction can fall in the
+ *     middle of a tool loop, each one yielding its own `compact`);
+ *   - a `compact` with no `compact_started` before it (`compact_started` is optional);
+ *   - a `compact` or `compact_failed` for a compaction closed by the terminal `error`
+ *     or by the end of the stream — such a compaction is closed silently.
+ */
+export function compactionOrderingAssertions(events: UnifiedEvent[]): ContractAssertion[] {
+  const lastResultIdx = events.map((e) => e.type).lastIndexOf('result');
+  const lastErrorIdx = events.map((e) => e.type).lastIndexOf('error');
+  const stranded: number[] = [];
+  events.forEach((e, i) => {
+    if (e.type !== 'compact_failed') return;
+    if (i < lastResultIdx) return;
+    if (i < lastErrorIdx) return;
+    stranded.push(i);
+  });
+  const message =
+    lastResultIdx === -1
+      ? `compact_failed at index ${stranded.join(', ')} has no result after it ` +
+        `(stream has no result and does not end on an error) — a compact_failed must be ` +
+        `emitted before its turn's result`
+      : `compact_failed at index ${stranded.join(', ')} comes after the result of its turn ` +
+        `(last result at index ${lastResultIdx}) — compaction events are ordered, not side-band, ` +
+        `and a compact_failed must be emitted before its turn's result`;
+
+  // Walk in order: one open compaction at a time, identified by the index of the
+  // `compact_started` that opened it. The end of the stream closes it silently.
+  let openIdx = -1;
+  const reopened: Array<[number, number]> = [];
+  events.forEach((e, i) => {
+    if (e.type === 'compact_started') {
+      if (openIdx !== -1) reopened.push([openIdx, i]);
+      else openIdx = i;
+      return;
+    }
+    if (e.type === 'compact' || e.type === 'compact_failed' || e.type === 'result') {
+      openIdx = -1;
+      return;
+    }
+    // The terminal error: the LAST `error`, same convention as `lastErrorIdx` above, and
+    // only when no `result` follows it — an `error` the run continued past to a `result`
+    // was not terminal and closes nothing.
+    if (e.type === 'error' && i === lastErrorIdx && i > lastResultIdx) openIdx = -1;
+  });
+  const reopenMessage =
+    reopened
+      .map(([first, second]) => `compact_started at index ${second} while the compaction opened by compact_started at index ${first} was still open`)
+      .join('; ') +
+    ' — a compaction closes at its compact, its compact_failed, the turn\'s result, a terminal error ' +
+    'or the end of the stream before another compact_started may open one';
+
+  return [
+    assert('compact_failed precedes the result of its turn', stranded.length === 0, message),
+    assert('at most one compact_started per open compaction', reopened.length === 0, reopenMessage),
+  ];
+}
+
+/**
+ * Validate the compaction-event ordering of an already-collected run (M12).
+ * See {@link compactionOrderingAssertions} for what is and is not asserted.
+ */
+export function assertCompactionOrdering(events: UnifiedEvent[]): ContractResult {
+  return buildResult('compaction_ordering', events, compactionOrderingAssertions(events));
+}
+
 function buildResult(scenario: string, events: UnifiedEvent[], assertions: ContractAssertion[]): ContractResult {
   return {
     scenario,
@@ -58,20 +146,23 @@ export async function assertSimpleText(stream: AsyncIterable<UnifiedEvent>): Pro
     );
   }
 
-  // "Terminal" means last non-`flush`, non-`warning`. Both are side-band: `flush` is
-  // a boundary marker, and a `warning` may legitimately trail the terminal `result`
-  // (the background-task hold raises one from a timer, after the last result — M17).
+  // "Terminal" means last non-`warning` event (M01). `warning` is the only side-band
+  // event: its position carries no meaning, so it may legitimately trail the terminal
+  // `result` (the background-task hold raises one from a timer, after the last result
+  // — M17). Compaction events are ordered, not side-band, and are not exempt.
   // Same precedent as the `adapter_ready is the first non-warning event` check below.
-  const terminal = events.filter((e) => e.type !== 'flush' && e.type !== 'warning');
+  const terminal = events.filter((e) => e.type !== 'warning');
   if (terminal.length > 0) {
     assertions.push(
       assert(
         'result is terminal event',
         terminal[terminal.length - 1].type === 'result',
-        `Last non-flush/non-warning event is ${terminal[terminal.length - 1].type}, expected result`,
+        `Last non-warning event is ${terminal[terminal.length - 1].type}, expected result`,
       ),
     );
   }
+
+  assertions.push(...compactionOrderingAssertions(events));
 
   return buildResult('simple_text', events, assertions);
 }
@@ -110,6 +201,8 @@ export async function assertToolUse(stream: AsyncIterable<UnifiedEvent>): Promis
     assert('has assistant_message', assistantMessages.length >= 1, `Expected ≥1 assistant_message, got ${assistantMessages.length}`),
   );
 
+  assertions.push(...compactionOrderingAssertions(events));
+
   return buildResult('tool_use', events, assertions);
 }
 
@@ -143,6 +236,8 @@ export async function assertThinking(stream: AsyncIterable<UnifiedEvent>): Promi
 
   const results = events.filter((e) => e.type === 'result');
   assertions.push(assert('has result event', results.length === 1, `Expected 1 result, got ${results.length}`));
+
+  assertions.push(...compactionOrderingAssertions(events));
 
   return buildResult('thinking', events, assertions);
 }
@@ -414,6 +509,8 @@ export async function assertMultiTurn(stream: AsyncIterable<UnifiedEvent>): Prom
       assert('result.rawMessages.length ≥ 2', result.rawMessages.length >= 2, `Expected ≥2 rawMessages, got ${result.rawMessages.length}`),
     );
   }
+
+  assertions.push(...compactionOrderingAssertions(events));
 
   return buildResult('multi_turn', events, assertions);
 }

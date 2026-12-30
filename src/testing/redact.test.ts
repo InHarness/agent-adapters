@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { redactSecrets } from '../redact.js';
+import { redactByOrigin, redactSecrets, type OriginEntry } from '../redact.js';
 
 describe('redactSecrets', () => {
   it('redacts flat apiKey', () => {
@@ -137,5 +137,102 @@ describe('redactSecrets', () => {
     expect(out.name).toBe('server');
     expect(out.apiKey).toBe('[REDACTED]');
     expect(out.self).toBe('[CIRCULAR]');
+  });
+});
+
+describe('redactByOrigin', () => {
+  const config = () => ({
+    options: {
+      model: 'm',
+      env: {
+        HOME_DIR: '/home/me',
+        MY_DB_PASS_PLAIN: 'hunter2',
+        PINNED: '1',
+        UNMAPPED: 'visible',
+      },
+      mcpServers: {
+        stdio: { command: 'npx', args: ['srv'], env: { WEIRD: 'plain-secret', NODE_ENV: 'production' } },
+        http: { type: 'http', url: 'https://x.example', headers: { 'X-Custom': 'opaque-value' } },
+      },
+    },
+  });
+  const origins: OriginEntry[] = [
+    { path: ['options', 'env', 'HOME_DIR'], origin: 'host_env' },
+    { path: ['options', 'env', 'MY_DB_PASS_PLAIN'], origin: 'custom_env' },
+    { path: ['options', 'env', 'PINNED'], origin: 'adapter' },
+    { path: ['options', 'mcpServers', 'stdio', 'env'], origin: 'mcp_env' },
+    { path: ['options', 'mcpServers', 'http', 'headers'], origin: 'mcp_headers' },
+  ];
+
+  it('redacts host env, custom_env, MCP env and MCP header values whatever key or prefix', () => {
+    const out = redactByOrigin(config(), origins);
+    expect(out.options.env.HOME_DIR).toBe('[REDACTED]');
+    expect(out.options.env.MY_DB_PASS_PLAIN).toBe('[REDACTED]');
+    expect(out.options.mcpServers.stdio.env).toEqual({ WEIRD: '[REDACTED]', NODE_ENV: '[REDACTED]' });
+    expect(out.options.mcpServers.http.headers).toEqual({ 'X-Custom': '[REDACTED]' });
+  });
+
+  it('keeps every key and leaves adapter-origin and unmapped values in clear', () => {
+    const out = redactByOrigin(config(), origins);
+    expect(Object.keys(out.options.env)).toEqual(['HOME_DIR', 'MY_DB_PASS_PLAIN', 'PINNED', 'UNMAPPED']);
+    expect(out.options.env.PINNED).toBe('1');
+    expect(out.options.env.UNMAPPED).toBe('visible');
+    expect(out.options.model).toBe('m');
+    expect(out.options.mcpServers.stdio.command).toBe('npx');
+    expect(out.options.mcpServers.http.url).toBe('https://x.example');
+  });
+
+  it('the last entry for a path wins (an adapter value overridden by custom_env is redacted)', () => {
+    const out = redactByOrigin(config(), [
+      { path: ['options', 'env', 'PINNED'], origin: 'adapter' },
+      { path: ['options', 'env', 'PINNED'], origin: 'custom_env' },
+    ]);
+    expect(out.options.env.PINNED).toBe('[REDACTED]');
+    const back = redactByOrigin(config(), [
+      { path: ['options', 'env', 'PINNED'], origin: 'custom_env' },
+      { path: ['options', 'env', 'PINNED'], origin: 'adapter' },
+    ]);
+    expect(back.options.env.PINNED).toBe('1');
+  });
+
+  it('still applies redactSecrets on top', () => {
+    const out = redactByOrigin({ apiKey: 'abc', other: 'sk-abcdef', env: { GITHUB_TOKEN: 'x' } }, [
+      { path: ['env', 'GITHUB_TOKEN'], origin: 'adapter' },
+    ]);
+    expect(out).toEqual({ apiKey: '[REDACTED]', other: '[REDACTED]', env: { GITHUB_TOKEN: '[REDACTED]' } });
+  });
+
+  it('works on a copy and ignores paths that do not exist', () => {
+    const input = config();
+    const snapshot = JSON.parse(JSON.stringify(input));
+    const out = redactByOrigin(input, [
+      ...origins,
+      { path: ['options', 'env', 'MISSING'], origin: 'custom_env' },
+      { path: ['nope', 'deeper', 'key'], origin: 'host_env' },
+    ]);
+    expect(input).toEqual(snapshot);
+    expect(out).not.toBe(input);
+    expect('MISSING' in out.options.env).toBe(false);
+    expect('nope' in out).toBe(false);
+  });
+
+  it('never writes into objects redactSecrets passed through by reference (secret-looking MCP server name)', () => {
+    const server = { command: 'npx', env: { PLAIN: 'mcp-env-value' }, headers: { 'X-Custom': 'mcp-header-value' } };
+    const input = { options: { mcpServers: { 'my-token-srv': server } } };
+    const out = redactByOrigin(input, [
+      { path: ['options', 'mcpServers', 'my-token-srv', 'env'], origin: 'mcp_env' },
+      { path: ['options', 'mcpServers', 'my-token-srv', 'headers'], origin: 'mcp_headers' },
+    ]);
+    expect(server.env).toEqual({ PLAIN: 'mcp-env-value' });
+    expect(server.headers).toEqual({ 'X-Custom': 'mcp-header-value' });
+    expect(input.options.mcpServers['my-token-srv']).toBe(server);
+    expect(out.options.mcpServers['my-token-srv'].env).toEqual({ PLAIN: '[REDACTED]' });
+    expect(out.options.mcpServers['my-token-srv'].headers).toEqual({ 'X-Custom': '[REDACTED]' });
+    expect(out.options.mcpServers['my-token-srv'].command).toBe('npx');
+  });
+
+  it('leaves empty strings as they are (nothing to leak)', () => {
+    const out = redactByOrigin({ env: { EMPTY: '' } }, [{ path: ['env', 'EMPTY'], origin: 'custom_env' }]);
+    expect(out.env.EMPTY).toBe('');
   });
 });

@@ -17,7 +17,8 @@ for await (const event of adapter.execute({
   if (event.type === 'result') {
     // Two distinct metrics — see "Token usage" section below.
     console.log(`\n\nBilling: ${event.usage.inputTokens}in / ${event.usage.outputTokens}out`);
-    console.log(`Context window used: ${event.contextSize} tokens`);
+    // `contextSize` is undefined when the adapter has no window reading for the turn.
+    console.log(`Context window used: ${event.contextSize ?? '(no reading)'} tokens`);
   }
 }
 ```
@@ -267,7 +268,7 @@ All adapters produce the same event types:
 
 | Event | Description |
 |---|---|
-| `adapter_ready` | SDK-native config snapshot emitted once at startup (secrets redacted) |
+| `adapter_ready` | SDK-native config snapshot emitted once at startup (secrets redacted by key name, value prefix and origin — see below) |
 | `text_delta` | Incremental text output |
 | `thinking` | Model reasoning/thinking |
 | `tool_use` | Tool invocation started |
@@ -276,11 +277,15 @@ All adapters produce the same event types:
 | `subagent_started` | Subagent lifecycle cycle began. `resumed: true` when the model re-entered a helper it already spawned (claude-code `SendMessage`) — same `taskId`, new `toolUseId`. Only agents *this run* spawned: teammates and cross-session peers emit nothing |
 | `subagent_progress` | Subagent progress update |
 | `subagent_completed` | Subagent cycle finished — one per `subagent_started`, so a re-entered agent closes more than once; its terminator is the **last** completion for its `taskId` |
-| `result` | Terminal event — output, rawMessages, usage (BILLING tokens), contextSize (CONTEXT WINDOW utilization) |
+| `result` | Terminal event — output, rawMessages, usage (BILLING tokens), contextSize (CONTEXT WINDOW utilization). Optional `localCommand` (today only `'compact'`) marks a turn that ran a local command with no model generation — read its presence, not its value; such a `result` is not a context-window reading (`localCommand` added in 0.22.0) |
 | `user_message` | A message pushed into the live session mid-turn (streaming-input mode — see [Mid-turn message injection](#mid-turn-message-injection)) |
 | `error` | Error event |
 | `warning` | Non-fatal notice (e.g. an option was dropped by this adapter) |
-| `flush` | Context compaction boundary |
+| `compact_started` | A context compaction is running. No payload. Optional — a `compact` may arrive without it. At most one per compaction: the compaction stays open until its `compact`, its `compact_failed`, the turn's `result`, a terminal `error` or the end of the stream; a later compaction gets its own. Never terminal. Added in 0.22.0 |
+| `compact` | A compaction finished: `trigger` (`'manual'` for every `/compact`, `'auto'` for the engine's own), `preTokens`, and when known `postTokens`, `durationMs`, `summary`. `postTokens` is not the context size after compaction (it excludes system prompt and tools). A turn may carry several. Added in 0.22.0 |
+| `compact_failed` | A compaction failed: optional `error`. Arrives before the turn's `result`, at most once per failed compaction, and is never an `error` event. Added in 0.22.0 |
+
+The compaction events are ordinary ordered events and are not a capability: an adapter whose engine does not report compaction emits none of them and no `warning`. Today only claude-code emits them, for the main session only; codex, opencode and gemini emit none. Removed in 0.22.0: the `flush` event (and the `StreamObserver.onFlush` method) — there is no compaction boundary hint any more, use the compaction events above. `warning` is the only side-band event — "`result` is terminal" means the last non-`warning` event.
 
 <!-- anchor: m9otdye2 -->
 ### adapter_ready — startup audit trail
@@ -302,7 +307,14 @@ for await (const event of adapter.execute(params)) {
   - opencode: `{ port, config }` — the `createOpencode()` input.
   - gemini: the `ConfigParameters` passed to `new Config(...)`.
 
-**Secret redaction.** Field names matching `/apikey|api_key|token|secret|password|authorization|credential|bearer/i` have their string values replaced with `'[REDACTED]'`. Redaction is recursive through nested objects and arrays, so MCP `env` entries like `GITHUB_TOKEN` and `headers: { Authorization: 'Bearer ...' }` are also scrubbed. The payload is therefore safe to log at info level. A secret stashed under a non-matching custom field name (e.g. `{ myCustom: 'sk-xxx' }`) won't be caught — use conventional field names for credentials.
+**Secret redaction.** Field names matching `/apikey|api_key|token|secret|password|authorization|credential|bearer/i` have their string values replaced with `'[REDACTED]'`. Redaction is recursive through nested objects and arrays, so MCP `env` entries like `GITHUB_TOKEN` and `headers: { Authorization: 'Bearer ...' }` are also scrubbed. The payload is therefore safe to log at info level. A secret stashed under a non-matching custom field name is still caught when its value starts with a known credential prefix (`sk-`, `xoxb-`, `ghp_`, `AKIA…`, `AIza…`).
+
+**Redaction by origin (added in 0.22.0).** On top of that, every adapter redacts its `sdkConfig` by where each value came from: every value inherited from the host environment (`process.env`), every `custom_env` value, and every MCP server's `env` and `headers` value is replaced with `'[REDACTED]'`, whatever its key or value prefix. The keys stay visible, so you can still audit which variables were set. Only values the adapter sets itself stay in clear — constants and values derived from typed options — and only when `custom_env` does not override them. Redaction works on a copy: the options handed to the SDK are unchanged. Per adapter:
+
+- **claude-code:** host-environment values in `options.env`, `custom_env`, and MCP `env` / `headers` are redacted. In clear: `CLAUDE_CODE_DISABLE_CRON` (always), `CLAUDE_CODE_ENABLE_TODO_TOOLS` (constants) and `ANTHROPIC_BASE_URL` (from `ollama_baseUrl`); an adapter value that `custom_env` overrides is the consumer's and is redacted.
+- **codex:** `codexOptions.apiKey` inherited from the host `OPENAI_API_KEY` (no `codex_apiKey` configured) is redacted whatever its prefix. codex carries no `custom_env` values and no MCP `env` / `headers` (`mcpServers` is ignored with a warning).
+- **opencode:** every `config.mcp.<server>.env` value, and the provider key inherited from the host `OPENROUTER_API_KEY` (`config.provider.<providerID>.api`, no `opencode_apiKey` configured), are redacted whatever their prefix.
+- **gemini:** the `env` of stdio MCP servers and the `headers` of SSE/HTTP MCP servers in `mcpServers` are redacted.
 
 If the adapter had to drop or override options (e.g. Codex emits a `warning` when `mcpServers` is provided), those `warning` events fire *before* `adapter_ready`, so the ordering reads as: "here is what I threw away → here is what I kept".
 
@@ -820,7 +832,7 @@ Every `result` event carries **two distinct metrics** — pick the right one for
 
 | Metric                 | Field on `result`                       | Bounded by              | Use for                                          |
 |------------------------|-----------------------------------------|-------------------------|--------------------------------------------------|
-| **USAGE BILLING TOKENS**  | `result.usage` (per-`execute()` call) | unbounded across turns  | cost, billing alarms, USD estimation             |
+| **USAGE BILLING TOKENS**  | `result.usage` (per turn)             | unbounded across turns  | cost, billing alarms, USD estimation             |
 | **USAGE CONTEXT WINDOW**  | `result.contextSize`                  | model's context window  | "tokens left", IDE-style `12.6k / 200k` bars     |
 
 Both are emitted by every adapter (claude-code, codex, gemini, opencode) on every `result`. They mean different things: billing totals can grow without bound across resumed turns (replayed history is re-billed, often at a cache-discounted rate), while context-window utilization is capped by the model and can never exceed it.
@@ -828,7 +840,7 @@ Both are emitted by every adapter (claude-code, codex, gemini, opencode) on ever
 <!-- anchor: 1fxt5p78 -->
 ### USAGE CONTEXT WINDOW — show "X / 200k" utilization
 
-Take the LAST turn's `contextSize` and divide by the model's window. `getModelContextWindow(architecture, model)` returns the cap.
+Take the `contextSize` of the LAST `result` WITHOUT `localCommand` and divide by the model's window. `getModelContextWindow(architecture, model)` returns the cap. A `result` carrying `localCommand` (of any value, e.g. a `/compact` turn) reports `contextSize: 0`, which is not a reading, so it leaves the run's `contextSize` unchanged. `contextSize` is optional: when the last `result` without `localCommand` has it `undefined`, the run has no window reading — it is not `0`.
 
 ```ts
 import { createAdapter, getModelContextWindow } from '@inharness-ai/agent-adapters';
@@ -837,27 +849,36 @@ const architecture = 'claude-code';
 const model = 'sonnet-4.6';
 const adapter = createAdapter(architecture);
 
-let lastContextSize = 0;
+let lastContextSize: number | undefined;
 for await (const event of adapter.execute({
   prompt: 'Summarize today\'s standup.',
   systemPrompt: 'Be concise.',
   model,
 })) {
-  if (event.type === 'result') lastContextSize = event.contextSize;
+  if (event.type === 'result' && !event.localCommand) lastContextSize = event.contextSize;
 }
 
 const cap = getModelContextWindow(architecture, model) ?? 200_000;
-const pct = ((lastContextSize / cap) * 100).toFixed(1);
-console.log(`Context: ${lastContextSize.toLocaleString()} / ${cap.toLocaleString()} (${pct}%)`);
-// → Context: 12,624 / 200,000 (6.3%)
+if (lastContextSize === undefined) {
+  console.log('Context: no window reading for this run');
+} else {
+  const pct = ((lastContextSize / cap) * 100).toFixed(1);
+  console.log(`Context: ${lastContextSize.toLocaleString()} / ${cap.toLocaleString()} (${pct}%)`);
+  // → Context: 12,624 / 200,000 (6.3%)
+}
 ```
 
-`contextSize = usage.inputTokens + usage.outputTokens` after THIS turn — do NOT sum it across turns. Each turn's `inputTokens` already includes the full conversation up to that point (the model is re-fed the history every turn); adding `outputTokens` gives the post-turn conversation size. The `contextSize()` helper from `@inharness-ai/agent-adapters` exposes the same calculation if you only have a `UsageStats` in hand.
+`contextSize` is the window after THIS turn, never a sum — do NOT add it up across turns or across model calls. The run's value is the `contextSize` of the last `result` without `localCommand`. How each adapter counts it:
+
+- **claude-code (changed in 0.22.0):** the prompt plus the final output of the turn's **last main-session model call** (`parent_tool_use_id == null`; subagent calls never set it): the input side from that call's `assistant` frame, the output side from that call's last `message_delta`. Since `result.usage` is the sum over the turn's calls, `contextSize` is no longer `usage.inputTokens + usage.outputTokens` when a turn made several calls. After a mid-turn auto-compaction the last call is one made after it, so `contextSize` shows the window as compacted at the end of the turn. When either frame of that call is missing, or the turn has no main-session call after its last compaction, there is no reading and `contextSize` is `undefined` — never `0` and never the turn sum `usage.inputTokens + usage.outputTokens`.
+- **codex, opencode, gemini:** still computed from the turn's usage, `usage.inputTokens + usage.outputTokens`.
+
+A call's `inputTokens` already includes the full conversation up to that call (the model is re-fed the history, cache included); adding `outputTokens` gives the conversation size after it. A `localCommand` result has `contextSize` `0` — the only zero, never a reading, because a model call always has a non-empty prompt. The `contextSize(usage)` helper is just `usage.inputTokens + usage.outputTokens` over whatever usage you pass; it is **not** the same as `result.contextSize` on claude-code — read `result.contextSize` directly.
 
 <!-- anchor: e6drht70 -->
 ### USAGE BILLING TOKENS — sum across turns for session totals
 
-`result.usage` is the cost of THIS `execute()` call only. On a resumed session (`resumeSessionId`), the new turn's `usage` does NOT include prior turns. To show a running session-level total, sum across calls:
+`result.usage` is the cost of THIS turn only, never a running total. On claude-code it is the SDK's per-turn sum over the turn's model calls (billing), with the cache buckets inside `inputTokens`; a `localCommand` result reports all-zero usage and adds nothing. On a resumed session (`resumeSessionId`), the new turn's `usage` does NOT include prior turns. To show a running session-level total, sum across calls:
 
 ```ts
 import { addUsage, sumUsage, sumUsageFromEvents } from '@inharness-ai/agent-adapters';
@@ -900,7 +921,7 @@ All exported from `@inharness-ai/agent-adapters`:
 |----------------------------------------------------|--------------------------------------------------------------------------|
 | `addUsage(a, b)` / `sumUsage(...)` / `sumUsageFromEvents(events)` | Aggregate per-call usage across turns (BILLING totals)         |
 | `subtractUsage(a, b)`                              | Field-wise floored subtraction (used internally by codex; exposed for symmetry) |
-| `contextSize(usage)`                               | `usage.inputTokens + usage.outputTokens` — same as `result.contextSize`  |
+| `contextSize(usage)`                               | `usage.inputTokens + usage.outputTokens` of the given usage — not equal to `result.contextSize` on claude-code (0.22.0+), whose `result.usage` is a turn sum |
 | `getModelContextWindow(architecture, model)` / `MODEL_CONTEXT_WINDOWS` | Per-model context-window caps (returns `undefined` for unknown models)  |
 
 All are pure, stateless, and never mutate their inputs.
@@ -971,6 +992,8 @@ const result = await assertSimpleText(myAdapter.execute(params));
 console.log(result.passed); // true/false
 console.log(result.assertions); // detailed per-assertion results
 ```
+
+`assertCompactionOrdering(events)` (added in 0.22.0) checks that every `compact_failed` comes before its turn's `result` and fails a second `compact_started` while a compaction is still open (not yet closed by a `compact`, `compact_failed`, `result` or terminal `error`); it accepts several `compact` events in one turn and a `compact` with no `compact_started` before it. `assertSimpleText`, `assertToolUse`, `assertThinking`, `assertMultiTurn` apply the same check.
 
 <!-- anchor: 41iwfwn9 -->
 ## Auth per adapter

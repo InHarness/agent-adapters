@@ -62,7 +62,6 @@ describe('dispatchEvent', () => {
       onSubagentStarted: vi.fn(),
       onSubagentProgress: vi.fn(),
       onSubagentCompleted: vi.fn(),
-      onFlush: vi.fn(),
       onResult: vi.fn(),
       onError: vi.fn(),
       onAdapterReady: vi.fn(),
@@ -77,7 +76,6 @@ describe('dispatchEvent', () => {
       { type: 'subagent_started', taskId: 't1', description: 'sub', toolUseId: 'tu2' },
       { type: 'subagent_progress', taskId: 't1', description: 'working' },
       { type: 'subagent_completed', taskId: 't1', status: 'completed' },
-      { type: 'flush' },
       { type: 'result', output: 'done', rawMessages: [msg], usage: { inputTokens: 1, outputTokens: 1 }, contextSize: 2 },
       { type: 'error', error: new Error('test') },
       { type: 'adapter_ready', adapter: 'claude-code', sdkConfig: { model: 'x' } },
@@ -95,10 +93,110 @@ describe('dispatchEvent', () => {
     expect(observer.onSubagentStarted).toHaveBeenCalled();
     expect(observer.onSubagentProgress).toHaveBeenCalled();
     expect(observer.onSubagentCompleted).toHaveBeenCalled();
-    expect(observer.onFlush).toHaveBeenCalled();
     expect(observer.onResult).toHaveBeenCalled();
     expect(observer.onError).toHaveBeenCalled();
     expect(observer.onAdapterReady).toHaveBeenCalledWith('claude-code', { model: 'x' });
+  });
+
+  it('dispatches compact_started to onCompactStarted', () => {
+    const onCompactStarted = vi.fn();
+    const onCompact = vi.fn();
+    const onCompactFailed = vi.fn();
+    dispatchEvent({ type: 'compact_started' }, [{ onCompactStarted, onCompact, onCompactFailed }]);
+    expect(onCompactStarted).toHaveBeenCalledTimes(1);
+    expect(onCompactStarted).toHaveBeenCalledWith();
+    expect(onCompact).not.toHaveBeenCalled();
+    expect(onCompactFailed).not.toHaveBeenCalled();
+  });
+
+  it('dispatches compact to onCompact with its full payload', () => {
+    const onCompact = vi.fn();
+    const onCompactStarted = vi.fn();
+    dispatchEvent(
+      {
+        type: 'compact',
+        trigger: 'manual',
+        preTokens: 120000,
+        postTokens: 8000,
+        durationMs: 4200,
+        summary: 'Summary of the conversation',
+      },
+      [{ onCompact, onCompactStarted }],
+    );
+    expect(onCompact).toHaveBeenCalledTimes(1);
+    expect(onCompact).toHaveBeenCalledWith({
+      trigger: 'manual',
+      preTokens: 120000,
+      postTokens: 8000,
+      durationMs: 4200,
+      summary: 'Summary of the conversation',
+    });
+    expect(onCompactStarted).not.toHaveBeenCalled();
+  });
+
+  it('dispatches a minimal compact (trigger, preTokens) without optional fields', () => {
+    const onCompact = vi.fn();
+    dispatchEvent({ type: 'compact', trigger: 'auto', preTokens: 5 }, [{ onCompact }]);
+    expect(onCompact).toHaveBeenCalledWith({ trigger: 'auto', preTokens: 5 });
+  });
+
+  it('dispatches compact_failed to onCompactFailed with its error, not to onError', () => {
+    const onCompactFailed = vi.fn();
+    const onError = vi.fn();
+    dispatchEvent({ type: 'compact_failed', error: 'prompt too long' }, [{ onCompactFailed, onError }]);
+    dispatchEvent({ type: 'compact_failed' }, [{ onCompactFailed, onError }]);
+    expect(onCompactFailed).toHaveBeenNthCalledWith(1, 'prompt too long');
+    expect(onCompactFailed).toHaveBeenNthCalledWith(2, undefined);
+    expect(onError).not.toHaveBeenCalled();
+  });
+});
+
+describe('observeStream compaction events', () => {
+  it('dispatches a compact that has no preceding compact_started', async () => {
+    const onCompactStarted = vi.fn();
+    const onCompact = vi.fn();
+
+    async function* source(): AsyncIterable<UnifiedEvent> {
+      yield { type: 'text_delta', text: 'a', isSubagent: false };
+      yield { type: 'compact', trigger: 'auto', preTokens: 100 };
+    }
+
+    const collected: UnifiedEvent[] = [];
+    for await (const event of observeStream(source(), [{ onCompactStarted, onCompact }])) {
+      collected.push(event);
+    }
+
+    expect(collected).toHaveLength(2);
+    expect(onCompactStarted).not.toHaveBeenCalled();
+    expect(onCompact).toHaveBeenCalledWith({ trigger: 'auto', preTokens: 100 });
+  });
+
+  it('dispatches each of several compact events in one turn, in order', async () => {
+    const onCompactStarted = vi.fn();
+    const onCompact = vi.fn();
+    const onToolUse = vi.fn();
+
+    async function* source(): AsyncIterable<UnifiedEvent> {
+      yield { type: 'compact_started' };
+      yield { type: 'compact', trigger: 'auto', preTokens: 100, postTokens: 10 };
+      yield { type: 'tool_use', toolName: 'Read', toolUseId: 'tu1', input: {}, isSubagent: false };
+      yield { type: 'compact', trigger: 'auto', preTokens: 200 };
+      yield { type: 'compact_started' };
+      yield { type: 'compact', trigger: 'manual', preTokens: 300 };
+    }
+
+    for await (const _ of observeStream(source(), [{ onCompactStarted, onCompact, onToolUse }])) {
+      // drain
+    }
+
+    expect(onCompactStarted).toHaveBeenCalledTimes(2);
+    expect(onToolUse).toHaveBeenCalledTimes(1);
+    expect(onCompact).toHaveBeenCalledTimes(3);
+    expect(onCompact.mock.calls.map((c) => c[0])).toEqual([
+      { trigger: 'auto', preTokens: 100, postTokens: 10 },
+      { trigger: 'auto', preTokens: 200 },
+      { trigger: 'manual', preTokens: 300 },
+    ]);
   });
 });
 
@@ -198,6 +296,18 @@ describe('createConsoleObserver', () => {
     const obsOff = createConsoleObserver({ stream: c2.stream, color: false, usage: false });
     dispatchEvent({ type: 'result', output: 'done', rawMessages: [msg], usage: { inputTokens: 10, outputTokens: 5 }, contextSize: 15 }, [obsOff]);
     expect(c2.output()).toBe('');
+  });
+
+  it('prints compaction events', () => {
+    const { stream, output } = captureStream();
+    const obs = createConsoleObserver({ stream, color: false });
+    dispatchEvent({ type: 'compact_started' }, [obs]);
+    dispatchEvent({ type: 'compact', trigger: 'manual', preTokens: 1000, postTokens: 100 }, [obs]);
+    dispatchEvent({ type: 'compact_failed', error: 'nope' }, [obs]);
+    const out = output();
+    expect(out).toContain('[compact] started');
+    expect(out).toContain('[compact] manual 1000 → 100 tokens');
+    expect(out).toContain('[compact failed]: nope');
   });
 
   it('formats errors', () => {

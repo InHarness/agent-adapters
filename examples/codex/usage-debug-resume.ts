@@ -38,7 +38,8 @@ async function runTurn(params: {
   text: string;
   sessionId?: string;
   usage: UsageStats;
-  contextSize: number;
+  /** `undefined` = no window reading for this turn (never conflated with 0). */
+  contextSize: number | undefined;
   // The raw cumulative reported by the SDK at the end of this turn — the
   // adapter doesn't expose this in result events, so we reconstruct it
   // ourselves: cumulative = (caller's prior or {0,0}) + emitted delta.
@@ -62,7 +63,7 @@ async function runTurn(params: {
   let text = '';
   let sessionId: string | undefined;
   let usage: UsageStats = { inputTokens: 0, outputTokens: 0 };
-  let contextSize = 0;
+  let contextSize: number | undefined;
 
   for await (const event of adapter.execute({
     prompt: params.prompt,
@@ -118,7 +119,9 @@ async function runTurn(params: {
   console.log(
     `cumulative BILLING: in=${cumulative.inputTokens} (fresh=${cumFresh}, cached=${cumCached}) out=${cumulative.outputTokens}`,
   );
-  console.log(`CONTEXT WINDOW after this turn: ${contextSize} tokens`);
+  console.log(
+    `CONTEXT WINDOW after this turn: ${contextSize === undefined ? '(no reading)' : `${contextSize} tokens`}`,
+  );
 
   return { text, sessionId, usage, contextSize, cumulative };
 }
@@ -158,6 +161,8 @@ async function main() {
   // model is unknown to the model registry.
   const window = getModelContextWindow('codex', 'gpt-5.4') ?? 400_000;
   const pct = (n: number): string => `${((n / window) * 100).toFixed(2)}%`;
+  const fmtWindow = (n: number | undefined): string =>
+    n === undefined ? '(no reading)' : `${n.toLocaleString()} (${pct(n)} of window)`;
 
   console.log('\n=== summary ===');
   console.log('USAGE BILLING TOKENS — what OpenAI bills you (replay re-billed at cache rate):');
@@ -168,10 +173,10 @@ async function main() {
     `\nUSAGE CONTEXT WINDOW — tokens in the model's window (cap ${window.toLocaleString()}):`,
   );
   console.log(
-    `  after turn 1: ${turn1.contextSize.toLocaleString()} (${pct(turn1.contextSize)} of window)`,
+    `  after turn 1: ${fmtWindow(turn1.contextSize)}`,
   );
   console.log(
-    `  after turn 2: ${turn2.contextSize.toLocaleString()} (${pct(turn2.contextSize)} of window)`,
+    `  after turn 2: ${fmtWindow(turn2.contextSize)}`,
   );
   console.log(
     '  ↑ grows by ~size of the new exchange each turn (tens to hundreds of tokens),',

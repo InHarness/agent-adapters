@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { execFileSync } from 'node:child_process';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { createAdapter } from '../../factory.js';
 import { resolveModel } from '../../models.js';
@@ -29,12 +29,14 @@ import type { ToolGroup } from '../../tool-groups.js';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import {
+  normalizeClaudeUsage,
   buildClaudeCodeToolPolicy,
   claudeCodeKnownBuiltins,
   CLAUDE_CODE_ADAPTER_SUPPRESSED_TOOLS,
   CLAUDE_CODE_CORE_TOOLS,
   CLAUDE_CODE_SUPPRESSED_HARNESS_TOOLS,
   CLAUDE_CODE_TOOL_GROUPS,
+  compactSummaryFromHookInput,
 } from '../../adapters/claude-code.js';
 import {
   assertSimpleText,
@@ -44,7 +46,7 @@ import {
   assertSubagentLifecycle,
 } from '../contract.js';
 import { AdapterAbortError, AdapterTimeoutError } from '../../types.js';
-import type { UnifiedEvent, UserInputResponse } from '../../types.js';
+import type { RuntimeExecuteParams, UnifiedEvent, UserInputResponse } from '../../types.js';
 import { architectureCapabilities } from '../../capabilities.js';
 import { probePathScope, detectOsSandbox } from '../../path-scope.js';
 import { PEER_SDK_RANGES, resolvePeerSdkVersion, evaluatePeerSdkVersion } from '../../sdk-version.js';
@@ -93,6 +95,8 @@ import {
   assertTodoListUpdated,
   runResumeScenario,
   RESUME_EXPECTED_NUMBER,
+  RESUME_TURN1_PROMPT,
+  RESUME_TURN1_SYSTEM_PROMPT,
   assertResumeUsageIndependence,
   makeSolidColorPng,
   IMAGE_RGB,
@@ -138,11 +142,90 @@ const sdkResultSubtypes = vi.hoisted(() => [] as string[]);
 // How many times `query()` was called — the evidence that a pre-dispatch refusal
 // never reached the SDK (live probe leg (f)).
 const sdkQueryCalls = vi.hoisted(() => ({ n: 0 }));
+// Compaction capture (A01 L5 compaction scenarios). While `active`, the tap records
+// every raw frame except `stream_event` (in arrival order, as a label in `timeline`
+// and in full in `frames`), registers an observing `PreCompact` and `PostCompact`
+// hook that records its input (and its place in `timeline`), and merges `extraHooks`
+// into the run's `options.hooks` — the consumer-hook path the adapter keeps as
+// `existingHooks`. Inactive, the tap changes nothing.
+// It also records the main-session (`parent_tool_use_id == null`) `stream_event`
+// frames whose event is `message_start` or `message_delta` — and no other stream
+// event — in `streamUsage`, kept apart from `frames` and `timeline` so the recorded
+// compaction frame orders stay as they are. Each entry carries `afterFrames`, the
+// number of `frames` recorded before it, so a leg can cut it at a turn's `result`.
+const sdkCompactTap = vi.hoisted(() => {
+  const tap = {
+    active: false,
+    timeline: [] as string[],
+    frames: [] as Record<string, unknown>[],
+    streamUsage: [] as { afterFrames: number; frame: Record<string, unknown> }[],
+    hookInputs: [] as { event: string; input: unknown }[],
+    extraHooks: {} as Record<string, unknown[]>,
+    start(extraHooks: Record<string, unknown[]> = {}): void {
+      tap.timeline.length = 0;
+      tap.frames.length = 0;
+      tap.streamUsage.length = 0;
+      tap.hookInputs.length = 0;
+      tap.extraHooks = extraHooks;
+      tap.active = true;
+    },
+    stop(): void {
+      tap.active = false;
+      tap.extraHooks = {};
+    },
+    label(f: Record<string, unknown>): string {
+      const type = String(f.type);
+      const subtype = typeof f.subtype === 'string' ? f.subtype : undefined;
+      if (type === 'system' && subtype === 'status') {
+        const parts = [`status=${String(f.status ?? null)}`];
+        if (f.compact_result !== undefined) parts.push(`compact_result=${String(f.compact_result)}`);
+        if (f.compact_error !== undefined) parts.push('compact_error');
+        return `system:status(${parts.join(' ')})`;
+      }
+      if (type === 'user') {
+        if (f.isSynthetic === true) return 'user(synthetic)';
+        if (f.isReplay === true) return 'user(replay)';
+        return 'user';
+      }
+      if (type === 'result') {
+        const parts = [subtype ?? '?'];
+        if (f.local_command !== undefined) parts.push(`local_command=${String(f.local_command)}`);
+        if (f.is_error === true) parts.push('is_error');
+        return `result(${parts.join(' ')})`;
+      }
+      return subtype ? `${type}:${subtype}` : type;
+    },
+  };
+  return tap;
+});
 vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
   const mod = await importOriginal<typeof import('@anthropic-ai/claude-agent-sdk')>();
+  const withCompactTapHooks = (args: Parameters<typeof mod.query>[0]): Parameters<typeof mod.query>[0] => {
+    if (!sdkCompactTap.active) return args;
+    const a = args as unknown as { options?: { hooks?: Record<string, unknown[]> } };
+    const hooks: Record<string, unknown[]> = { ...(a.options?.hooks ?? {}) };
+    for (const event of ['PreCompact', 'PostCompact']) {
+      hooks[event] = [
+        ...(hooks[event] ?? []),
+        {
+          hooks: [
+            async (input: unknown) => {
+              sdkCompactTap.timeline.push(`hook:${event}`);
+              sdkCompactTap.hookInputs.push({ event, input });
+              return { continue: true };
+            },
+          ],
+        },
+      ];
+    }
+    for (const [event, entries] of Object.entries(sdkCompactTap.extraHooks)) {
+      hooks[event] = [...(hooks[event] ?? []), ...entries];
+    }
+    return { ...args, options: { ...(a.options ?? {}), hooks } } as unknown as Parameters<typeof mod.query>[0];
+  };
   const tappedQuery = (args: Parameters<typeof mod.query>[0]): ReturnType<typeof mod.query> => {
     sdkQueryCalls.n += 1;
-    const q = mod.query(args);
+    const q = mod.query(withCompactTapHooks(args));
     return new Proxy(q, {
       get(target, prop) {
         if (prop === Symbol.asyncIterator) {
@@ -155,6 +238,19 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async (importOriginal) => {
                   const m = r.value as { type?: string; subtype?: string; tools?: string[] };
                   if (m.type === 'system' && m.subtype === 'init') sdkInitCatalogs.push([...(m.tools ?? [])]);
                   if (m.type === 'result' && m.subtype !== undefined) sdkResultSubtypes.push(m.subtype);
+                  if (sdkCompactTap.active && m.type !== 'stream_event') {
+                    const f = r.value as unknown as Record<string, unknown>;
+                    sdkCompactTap.frames.push(f);
+                    sdkCompactTap.timeline.push(sdkCompactTap.label(f));
+                  }
+                  if (sdkCompactTap.active && m.type === 'stream_event') {
+                    const f = r.value as unknown as Record<string, unknown>;
+                    const eventType = (f.event as { type?: unknown } | undefined)?.type;
+                    const mainSession = f.parent_tool_use_id === null || f.parent_tool_use_id === undefined;
+                    if (mainSession && (eventType === 'message_start' || eventType === 'message_delta')) {
+                      sdkCompactTap.streamUsage.push({ afterFrames: sdkCompactTap.frames.length, frame: f });
+                    }
+                  }
                 }
                 return r as IteratorResult<SDKMessage>;
               },
@@ -1791,12 +1887,12 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
           // as well on a run that died on a terminal error, so it cannot carry this claim.
           //
           // "Last" is read the way `assertUnifiedContract` reads it (`src/testing/contract.ts`)
-          // — the last non-`flush`, non-`warning` event. Both are side-band: `flush` is a
-          // boundary marker, and an active AC declares a `warning` trailing the terminal
-          // `result` conformant (the hold raises one from a timer). Asserting on the raw
+          // — the last non-`warning` event. `warning` is the only side-band event, and an
+          // active AC declares a `warning` trailing the terminal `result` conformant (the
+          // hold raises one from a timer). Asserting on the raw
           // `events.at(-1)` would fail a run that is conformant by the project's own
           // definition, which is a stricter claim than this leg is entitled to make.
-          const terminal = events.filter((e) => e.type !== 'flush' && e.type !== 'warning');
+          const terminal = events.filter((e) => e.type !== 'warning');
           const lastResultIdx = terminal.map((e) => e.type).lastIndexOf('result');
           expect(
             terminal
@@ -3493,6 +3589,746 @@ describe.skipIf(SKIP)(`claude-code e2e [${MODEL}]`, () => {
       expect(result, 'expected a result event').toBeDefined();
       assertUsageLegible(result!);
     }, 120_000);
+
+    // claude-code leg (M08, A01): a turn with at least two main-session model calls (an
+    // in-process MCP tool call between them). A main-session call is opened by a
+    // main-session `message_start`; its final usage merges its frames: the input side
+    // from its `assistant` frame, `output_tokens` from its last `message_delta` (the
+    // `assistant` frame's output side is not final). `contextSize` is the last call's
+    // prompt (cache included) plus that final output — never a sum — so it is smaller
+    // than the turn's billed `inputTokens + outputTokens`. Same run, the usage gate:
+    // the SDK's `result.usage` equals the sum of the main-session calls' final usage.
+    // Both are also logged in the `[L7-RECORD]` format.
+    it('claude-code: contextSize is the last main-session call, smaller than the turn sum; result.usage is the sum of the calls\' final usage', async (ctx) => {
+      const record = (field: string, value: string): void =>
+        console.log(`[L7-RECORD] sdk=${CC_SDK_VERSION} model=${MODEL} leg=usage ${field}: ${value}`);
+      const { config } = createE2eMcpServer();
+      sdkCompactTap.start();
+      let events: UnifiedEvent[];
+      try {
+        events = await collectE2E(
+          createAdapter('claude-code').execute({
+            prompt: TOOL_PROMPT,
+            systemPrompt: TOOL_SYSTEM_PROMPT,
+            model: MODEL,
+            maxTurns: 3,
+            mcpServers: { 'e2e-test': config },
+          }),
+        );
+      } finally {
+        sdkCompactTap.stop();
+      }
+      const frames = [...sdkCompactTap.frames];
+      const streamUsage = [...sdkCompactTap.streamUsage];
+      const result = findResult(events);
+      expect(result, `expected a result event. Sequence: ${events.map((e) => e.type).join(' → ')}`).toBeDefined();
+      assertUsageLegible(result!);
+
+      // The turn's raw frames: everything up to its `result` frame; its main-session
+      // `message_start` / `message_delta` stream frames: those that came before it.
+      const resultFrameIdx = frames.findIndex((f) => f.type === 'result');
+      const turnFrames = resultFrameIdx >= 0 ? frames.slice(0, resultFrameIdx + 1) : frames;
+      const resultFrame = resultFrameIdx >= 0 ? frames[resultFrameIdx] : undefined;
+      const turnStream = (resultFrameIdx >= 0 ? streamUsage.filter((s) => s.afterFrames <= resultFrameIdx) : streamUsage).map(
+        (s) => s.frame,
+      );
+
+      // Main-session model calls: each is opened by a main-session `message_start`
+      // (`parent_tool_use_id == null`); the `message_delta`s up to the next
+      // `message_start` belong to it. The SDK emits one `assistant` frame per content
+      // block of a call, all with the call's `message.id`; the input side of the call's
+      // usage is taken from its last such frame, `output_tokens` from its last
+      // `message_delta` (the `assistant` frame's output side is not final).
+      const usageOfFrame = (f: Record<string, unknown>): Record<string, unknown> | undefined => {
+        const m = f.message as { usage?: unknown } | undefined;
+        return m && m.usage && typeof m.usage === 'object' ? (m.usage as Record<string, unknown>) : undefined;
+      };
+      const mainAssistant = turnFrames.filter(
+        (f) => f.type === 'assistant' && (f.parent_tool_use_id === null || f.parent_tool_use_id === undefined),
+      );
+      const subagentAssistantCount = turnFrames.filter(
+        (f) => f.type === 'assistant' && f.parent_tool_use_id !== null && f.parent_tool_use_id !== undefined,
+      ).length;
+      const assistantUsageById = new Map<string, Record<string, unknown>>();
+      for (const f of mainAssistant) {
+        const id = (f.message as { id?: unknown } | undefined)?.id;
+        const usage = usageOfFrame(f);
+        if (typeof id === 'string' && usage) assistantUsageById.set(id, usage);
+      }
+      type StreamCall = { id: string | undefined; deltaOutputTokens: number | undefined; deltas: number };
+      const calls: StreamCall[] = [];
+      for (const f of turnStream) {
+        const ev = f.event as { type?: unknown; message?: { id?: unknown }; usage?: unknown } | undefined;
+        if (ev?.type === 'message_start') {
+          const id = ev.message?.id;
+          calls.push({ id: typeof id === 'string' ? id : undefined, deltaOutputTokens: undefined, deltas: 0 });
+        } else if (ev?.type === 'message_delta') {
+          const open = calls[calls.length - 1];
+          if (!open) continue;
+          open.deltas += 1;
+          const u = ev.usage as Record<string, unknown> | undefined;
+          if (u && typeof u.output_tokens === 'number') open.deltaOutputTokens = u.output_tokens;
+        }
+      }
+      record(
+        'main-session-calls',
+        `calls=${calls.length} main-assistant-frames=${mainAssistant.length} subagent-assistant-frames=${subagentAssistantCount} ` +
+          `stream-usage-frames=${turnStream.length}`,
+      );
+      if (calls.length < 2) {
+        console.warn(`[SKIP] usage claude-code leg: ${calls.length} main-session model call(s); need at least two`);
+        ctx.skip();
+        return;
+      }
+
+      // Each call's final usage: the input fields of its `assistant` frame, `output_tokens`
+      // of its last `message_delta`.
+      const finalUsage = calls.map((c, i) => {
+        const assistantUsage = c.id !== undefined ? assistantUsageById.get(c.id) : undefined;
+        expect(
+          assistantUsage,
+          `main-session call ${i} (message_start id=${String(c.id)}) has no assistant frame with usage`,
+        ).toBeDefined();
+        expect(
+          c.deltaOutputTokens,
+          `main-session call ${i} (id=${String(c.id)}) has no message_delta with output_tokens (deltas=${c.deltas})`,
+        ).toBeDefined();
+        return { ...assistantUsage!, output_tokens: c.deltaOutputTokens! } as Record<string, unknown>;
+      });
+
+      // contextSize = the last main-session call's inputTokens (cache included) + its final outputTokens.
+      const lastCall = normalizeClaudeUsage(finalUsage[finalUsage.length - 1]);
+      expect(lastCall, 'the last main-session call carried no usage').toBeDefined();
+      const referenceContextSize = lastCall!.inputTokens + lastCall!.outputTokens;
+      const turnTotal = result!.usage.inputTokens + result!.usage.outputTokens;
+      record(
+        'contextSize',
+        `result.contextSize=${result!.contextSize} last-call(in+final-out)=${referenceContextSize} ` +
+          `result.usage(in+out)=${turnTotal}`,
+      );
+      expect(
+        result!.contextSize,
+        'contextSize must equal the last main-session call prompt (cache included) + its last message_delta output_tokens',
+      ).toBe(referenceContextSize);
+      expect(result!.contextSize, 'contextSize must be smaller than the turn summed inputTokens + outputTokens').toBeLessThan(
+        turnTotal,
+      );
+
+      // Usage gate: the SDK result.usage equals the sum of the main-session calls' final usage.
+      const num = (u: Record<string, unknown> | undefined, k: string): number =>
+        u && typeof u[k] === 'number' ? (u[k] as number) : 0;
+      const keys = ['input_tokens', 'output_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens'];
+      const summed: Record<string, number> = Object.fromEntries(
+        keys.map((k) => [k, finalUsage.reduce((acc, u) => acc + num(u, k), 0)]),
+      );
+      const sdkUsage = resultFrame ? usageOfFrame({ message: { usage: resultFrame.usage } }) : undefined;
+      const reported: Record<string, number> = Object.fromEntries(keys.map((k) => [k, num(sdkUsage, k)]));
+      const perTurnSum = sdkUsage !== undefined && keys.every((k) => summed[k] === reported[k]);
+      const fmt = (o: Record<string, number>): string => keys.map((k) => `${k}=${o[k]}`).join(' ');
+      record(
+        'usage-gate',
+        `per-turn-sum=${perTurnSum} sum-of-calls={${fmt(summed)}} ` +
+          `sdk-result.usage={${sdkUsage === undefined ? 'absent' : fmt(reported)}} calls=${calls.length}`,
+      );
+      console.log(`[L7-RECORD] usage-gate: per-turn-sum=${perTurnSum}`);
+      expect(resultFrame, 'the turn emitted no SDK result frame').toBeDefined();
+      expect(sdkUsage, 'the SDK result frame carried no usage').toBeDefined();
+      expect(
+        reported,
+        'SDK result.usage must equal the sum of the main-session calls\' final usage (input fields from the assistant frame, output_tokens from the last message_delta)',
+      ).toEqual(summed);
+    }, 180_000);
+  });
+
+  // --- A01 L5 scenarios: compact-manual, compact-auto, compact-failed (SDK 0.3.358) ---
+  //
+  // `/compact` needs a conversation to compact, so the manual and the hook-blocked legs
+  // seed a session with one short turn and send `/compact` as the prompt of a turn that
+  // resumes it (`resumeSessionId`); the empty-session leg sends it as the first message
+  // of a fresh session. The raw frames and the compaction hooks' inputs come from the
+  // `sdkCompactTap` capture on the wrapped `query()` (top of this file) and are logged
+  // in the fixed `[L7-RECORD]` format — the measured input for the spec patch (frame
+  // order of a `/compact` turn, `compact_boundary.compact_metadata` fields, the
+  // `PostCompact` and `PreCompact` hook inputs, `durationMs`). The test-supplied
+  // blocking `PreCompact` hook goes in through the same capture, merged into the run's
+  // `options.hooks` next to the adapter's own hooks, as a consumer's hook would be.
+  describe('compaction (A01 L5, SDK 0.3.358)', () => {
+    const COMPACT_STREAM_BOUND_MS = 240_000;
+    const COMPACT_TEST_TIMEOUT_MS = 360_000;
+    const PRECOMPACT_BLOCK_REASON = 'compaction blocked by the e2e PreCompact hook';
+    /** Keys whose string value is logged verbatim in a record (everything else: type and length). */
+    const RECORD_VALUE_KEYS = new Set(['trigger', 'hook_event_name', 'status', 'compact_result', 'subtype']);
+
+    beforeEach(() => {
+      sdkCompactTap.stop();
+      sdkResultSubtypes.length = 0;
+    });
+
+    type CompactEvent = Extract<UnifiedEvent, { type: 'compact' }>;
+    type CompactFailedEvent = Extract<UnifiedEvent, { type: 'compact_failed' }>;
+    type ResultEvent = Extract<UnifiedEvent, { type: 'result' }>;
+
+    const sequenceOf = (events: UnifiedEvent[]): string => events.map((e) => e.type).join(' → ');
+
+    function l7Record(leg: string, field: string, value: string): void {
+      console.log(`[L7-RECORD] sdk=${CC_SDK_VERSION} model=${MODEL} leg=${leg} ${field}: ${value}`);
+    }
+
+    /** The shape of a value for a record: keys with types, string lengths, numbers and booleans as values. */
+    function shapeOf(v: unknown, key?: string, depth = 0): string {
+      if (v === null) return 'null';
+      if (v === undefined) return 'undefined';
+      if (Array.isArray(v)) return `array(${v.length})`;
+      if (typeof v === 'string') return key && RECORD_VALUE_KEYS.has(key) ? JSON.stringify(v) : `string(${v.length})`;
+      if (typeof v === 'number' || typeof v === 'boolean') return `${typeof v}=${String(v)}`;
+      if (typeof v === 'object') {
+        if (depth >= 2) return `object{${Object.keys(v).join(',')}}`;
+        return `{${Object.entries(v as Record<string, unknown>)
+          .map(([k, x]) => `${k}: ${shapeOf(x, k, depth + 1)}`)
+          .join(', ')}}`;
+      }
+      return typeof v;
+    }
+
+    const boundaryFrames = (): Record<string, unknown>[] =>
+      sdkCompactTap.frames.filter((f) => f.type === 'system' && f.subtype === 'compact_boundary');
+
+    /** Log the captured `/compact` turn: frame order, boundary metadata, hook inputs, result frame. */
+    function recordCompactTurn(leg: string): void {
+      l7Record(leg, 'frame-order', sdkCompactTap.timeline.join(' → ') || '(no frames)');
+      sdkCompactTap.frames
+        .filter((f) => f.type === 'result')
+        .forEach((r, i) =>
+          l7Record(
+            leg,
+            `result[${i}]`,
+            `subtype=${String(r.subtype)} local_command=${r.local_command === undefined ? 'absent' : String(r.local_command)} ` +
+              `is_error=${String(r.is_error)} usage=${shapeOf(r.usage)}`,
+          ),
+        );
+      const boundaries = boundaryFrames();
+      if (boundaries.length === 0) l7Record(leg, 'compact_boundary', 'absent');
+      boundaries.forEach((b, i) => {
+        const meta = b.compact_metadata;
+        l7Record(
+          leg,
+          `compact_boundary[${i}].compact_metadata`,
+          `keys=[${meta && typeof meta === 'object' ? Object.keys(meta).join(',') : ''}] ${shapeOf(meta)}`,
+        );
+      });
+      sdkCompactTap.frames
+        .filter((f) => f.type === 'system' && f.subtype === 'status')
+        .forEach((s, i) => l7Record(leg, `status[${i}]`, shapeOf(s)));
+      const synthetic = sdkCompactTap.frames.filter((f) => f.type === 'user' && f.isSynthetic === true);
+      synthetic.forEach((u, i) => {
+        const content = (u.message as { content?: unknown } | undefined)?.content;
+        l7Record(leg, `user(synthetic)[${i}].message.content`, shapeOf(content));
+      });
+      const hooks = sdkCompactTap.hookInputs;
+      if (hooks.length === 0) l7Record(leg, 'hook-inputs', 'none (no PreCompact / PostCompact call)');
+      hooks.forEach(({ event, input }, i) => {
+        const keys = input && typeof input === 'object' ? Object.keys(input) : [];
+        l7Record(leg, `${event}-input[${i}]`, `keys=[${keys.join(',')}] ${shapeOf(input)}`);
+        if (event === 'PostCompact') {
+          const summaryKeys = keys.filter((k) => /summary/i.test(k));
+          l7Record(
+            leg,
+            `${event}-input[${i}].summary-field`,
+            summaryKeys.length === 0
+              ? 'absent'
+              : summaryKeys
+                  .map((k) => `${k}=${shapeOf((input as Record<string, unknown>)[k])}`)
+                  .join(', '),
+          );
+        }
+      });
+    }
+
+    /** One short turn in a fresh session; returns its session id (the conversation to compact). */
+    async function seedCompactSession(): Promise<string> {
+      const events = await collectE2E(
+        createAdapter('claude-code').execute({
+          prompt: RESUME_TURN1_PROMPT,
+          systemPrompt: RESUME_TURN1_SYSTEM_PROMPT,
+          model: MODEL,
+          maxTurns: 1,
+        }),
+      );
+      const result = findResult(events);
+      expect(result?.sessionId, `the seed turn yielded no sessionId. Sequence: ${sequenceOf(events)}`).toBeTruthy();
+      return result!.sessionId!;
+    }
+
+    /** A `/compact` turn, captured by the tap; resumes `sessionId` when given. */
+    async function runCompactTurn(
+      prompt: string,
+      sessionId: string | undefined,
+      extraHooks: Record<string, unknown[]> = {},
+    ): Promise<UnifiedEvent[]> {
+      const params: RuntimeExecuteParams = {
+        prompt,
+        systemPrompt: SIMPLE_SYSTEM_PROMPT,
+        model: MODEL,
+        ...(sessionId ? { resumeSessionId: sessionId } : {}),
+      };
+      sdkCompactTap.start(extraHooks);
+      try {
+        return await collectE2E(createAdapter('claude-code').execute(params), COMPACT_STREAM_BOUND_MS);
+      } finally {
+        sdkCompactTap.stop();
+      }
+    }
+
+    const compactsOf = (events: UnifiedEvent[]): CompactEvent[] =>
+      events.filter((e): e is CompactEvent => e.type === 'compact');
+    const compactFailuresOf = (events: UnifiedEvent[]): CompactFailedEvent[] =>
+      events.filter((e): e is CompactFailedEvent => e.type === 'compact_failed');
+    const localCompactResultOf = (events: UnifiedEvent[]): ResultEvent | undefined =>
+      events.find((e): e is ResultEvent => e.type === 'result' && e.localCommand === 'compact');
+
+    /** A summary leaks a local transcript path when it names a `.jsonl`, the projects dir or the session file. */
+    function assertSummaryHasNoTranscriptPath(summary: string, sessionId: string): void {
+      expect(summary, 'summary names a .jsonl file').not.toContain('.jsonl');
+      expect(summary, 'summary names the ~/.claude/projects dir').not.toContain('/.claude/projects/');
+      expect(summary, 'summary names the home .claude dir').not.toContain(join(homedir(), '.claude'));
+      expect(summary, 'summary names the session file').not.toContain(`${sessionId}.jsonl`);
+      for (const { input } of sdkCompactTap.hookInputs) {
+        const transcriptPath = (input as { transcript_path?: unknown } | null)?.transcript_path;
+        if (typeof transcriptPath === 'string' && transcriptPath.length > 0) {
+          expect(summary, 'summary names the transcript path the hooks reported').not.toContain(transcriptPath);
+        }
+      }
+    }
+
+    /** The common checks of a successful manual `/compact` turn; returns its `compact`. */
+    function assertManualCompactTurn(events: UnifiedEvent[], leg: string): CompactEvent {
+      const sequence = sequenceOf(events);
+      const compacts = compactsOf(events);
+      expect(compacts.length, `${leg}: expected exactly one compact event. Sequence: ${sequence}`).toBe(1);
+      const compact = compacts[0]!;
+      expect(compact.trigger).toBe('manual');
+      expect(typeof compact.preTokens, `${leg}: preTokens must be a number`).toBe('number');
+
+      const result = localCompactResultOf(events);
+      expect(result, `${leg}: expected a result with localCommand 'compact'. Sequence: ${sequence}`).toBeDefined();
+      expect(events.indexOf(compact), `${leg}: the compact must precede the local-command result`).toBeLessThan(
+        events.indexOf(result!),
+      );
+      expect(result!.usage.inputTokens, `${leg}: local-command result usage must be zero`).toBe(0);
+      expect(result!.usage.outputTokens, `${leg}: local-command result usage must be zero`).toBe(0);
+      expect(result!.contextSize, `${leg}: local-command result contextSize must be 0`).toBe(0);
+      expect(compactFailuresOf(events), `${leg}: a successful /compact yields no compact_failed`).toEqual([]);
+      expect(events.filter((e) => e.type === 'error').map((e) => e.error.message)).toEqual([]);
+      const compactStartedCount = events.filter((e) => e.type === 'compact_started').length;
+      expect(
+        compactStartedCount,
+        `${leg}: one compaction yields at most one compact_started, however long it runs. Sequence: ${sequence}`,
+      ).toBeLessThanOrEqual(1);
+
+      l7Record(
+        leg,
+        'compact',
+        `trigger=${compact.trigger} preTokens=${compact.preTokens} postTokens=${compact.postTokens ?? 'absent'} durationMs=${compact.durationMs ?? 'absent'} summary=${compact.summary === undefined ? 'absent' : `string(${compact.summary.length})`} compact_started=${compactStartedCount}`,
+      );
+      l7Record(leg, 'unified-sequence', sequence);
+      return compact;
+    }
+
+    // (1) compact-manual
+    it('compact-manual: a live /compact yields compact { trigger: manual } then result { localCommand }', async () => {
+      const sessionId = await seedCompactSession();
+      const events = await runCompactTurn('/compact', sessionId);
+      recordCompactTurn('compact-manual');
+      assertManualCompactTurn(events, 'compact-manual');
+    }, COMPACT_TEST_TIMEOUT_MS);
+
+    it('compact-manual (instruction leg): /compact <instruction> yields a summary with no local transcript path', async () => {
+      const sessionId = await seedCompactSession();
+      const events = await runCompactTurn(`/compact focus on the number ${RESUME_EXPECTED_NUMBER}`, sessionId);
+      recordCompactTurn('compact-manual-instruction');
+      const compact = assertManualCompactTurn(events, 'compact-manual-instruction');
+      expect(typeof compact.summary, 'the instruction leg must carry a summary').toBe('string');
+      expect(compact.summary!.trim().length, 'the summary must not be empty').toBeGreaterThan(0);
+      assertSummaryHasNoTranscriptPath(compact.summary!, sessionId);
+      l7Record(
+        'compact-manual-instruction',
+        'summary-mentions-number',
+        String(compact.summary!.includes(RESUME_EXPECTED_NUMBER)),
+      );
+    }, COMPACT_TEST_TIMEOUT_MS);
+
+    // (2) compact-auto — the low window goes in through `custom_env`, so an automatic
+    // compaction is also the proof that `custom_env` reaches the engine environment.
+    it('compact-auto: a low CLAUDE_CODE_AUTO_COMPACT_WINDOW through custom_env yields compact { trigger: auto } mid-run', async (ctx) => {
+      const window = process.env.E2E_CC_AUTO_COMPACT_WINDOW || '60000';
+      const leg = 'compact-auto';
+      const events = await (async (): Promise<UnifiedEvent[]> => {
+        sdkCompactTap.start();
+        try {
+          return await collectE2E(
+            createAdapter('claude-code').execute({
+              prompt:
+                'Run these Bash commands one at a time, each as its own separate tool call, waiting for each ' +
+                'result before the next: `seq 1 3000`, `seq 3001 6000`, `seq 6001 9000`, `seq 9001 12000`, ' +
+                '`seq 12001 15000`, `seq 15001 18000`. Do not combine them, do not pipe or truncate their output. ' +
+                'After the last one, reply with exactly: DONE.',
+              systemPrompt: 'You run the Bash commands you are given exactly as written, one tool call per command.',
+              model: MODEL,
+              maxTurns: 12,
+              architectureConfig: { custom_env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: window } },
+            }),
+            COMPACT_STREAM_BOUND_MS,
+          );
+        } finally {
+          sdkCompactTap.stop();
+        }
+      })();
+      const sequence = sequenceOf(events);
+      recordCompactTurn(leg);
+      l7Record(leg, 'window', `CLAUDE_CODE_AUTO_COMPACT_WINDOW=${window} (custom_env)`);
+      l7Record(leg, 'unified-sequence', sequence);
+
+      const isErrorResult = sdkCompactTap.frames.some((f) => f.type === 'result' && f.is_error === true);
+      l7Record(
+        leg,
+        'is_error-result',
+        `${isErrorResult ? 'yes' : 'no'} (known drift SDK 0.3.284: thrashing auto-compaction ends the run with is_error; the adapter maps it to error)`,
+      );
+      if (isErrorResult) {
+        expect(
+          events.some((e) => e.type === 'error'),
+          `an is_error result must surface as an error event. Sequence: ${sequence}`,
+        ).toBe(true);
+      }
+
+      const crossed =
+        events.some((e) => e.type === 'compact_started' || e.type === 'compact' || e.type === 'compact_failed') ||
+        boundaryFrames().length > 0;
+      if (!crossed) {
+        console.warn(
+          `[INCONCLUSIVE] compact-auto: the run never crossed the auto-compact window (${window}) — no ` +
+            `compact_started / compact / compact_failed and no compact_boundary frame. Sequence: ${sequence}`,
+        );
+        ctx.skip();
+        return;
+      }
+
+      const autos = compactsOf(events).filter((c) => c.trigger === 'auto');
+      expect(autos.length, `the window was crossed, so a compact with trigger auto is expected. Sequence: ${sequence}`).toBeGreaterThanOrEqual(1);
+      for (const auto of autos) {
+        const idx = events.indexOf(auto);
+        expect(typeof auto.preTokens).toBe('number');
+        expect(
+          events.slice(0, idx).some((e) => e.type === 'result'),
+          `an auto compact must land inside the turn, before its result. Sequence: ${sequence}`,
+        ).toBe(false);
+        expect(
+          events.slice(idx + 1).some((e) => e.type === 'result' || e.type === 'error'),
+          `the turn must end after its auto compact. Sequence: ${sequence}`,
+        ).toBe(true);
+        l7Record(
+          leg,
+          'compact',
+          `trigger=auto preTokens=${auto.preTokens} postTokens=${auto.postTokens ?? 'absent'} durationMs=${auto.durationMs ?? 'absent'} summary=${auto.summary === undefined ? 'absent' : `string(${auto.summary.length})`}`,
+        );
+      }
+    }, COMPACT_TEST_TIMEOUT_MS);
+
+    // (3a) compact-failed — a test-supplied PreCompact hook blocks the compaction.
+    it('compact-failed (PreCompact block): exactly one compact_failed { error }, before the result, no error event', async (ctx) => {
+      const leg = 'compact-failed-precompact';
+      const sessionId = await seedCompactSession();
+      const events = await runCompactTurn('/compact', sessionId, {
+        PreCompact: [{ hooks: [async () => ({ decision: 'block', reason: PRECOMPACT_BLOCK_REASON })] }],
+      });
+      const sequence = sequenceOf(events);
+      recordCompactTurn(leg);
+      l7Record(leg, 'unified-sequence', sequence);
+
+      const preCompactCalls = sdkCompactTap.hookInputs.filter((h) => h.event === 'PreCompact');
+      if (preCompactCalls.length === 0) {
+        console.warn(`[INCONCLUSIVE] ${leg}: the PreCompact hook never fired. Sequence: ${sequence}`);
+        ctx.skip();
+        return;
+      }
+      const failures = compactFailuresOf(events);
+      if (failures.length === 0 && compactsOf(events).length > 0) {
+        console.warn(
+          `[INCONCLUSIVE] ${leg}: the engine did not honour the PreCompact block — the compaction completed. ` +
+            `Sequence: ${sequence}`,
+        );
+        ctx.skip();
+        return;
+      }
+
+      expect(failures.length, `a blocked compaction yields exactly one compact_failed. Sequence: ${sequence}`).toBe(1);
+      expect(typeof failures[0]!.error, 'the blocked compaction must carry its error text').toBe('string');
+      const resultIdx = events.findIndex((e) => e.type === 'result');
+      expect(resultIdx, `expected the turn's result. Sequence: ${sequence}`).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf(failures[0]!), 'compact_failed must precede the turn result').toBeLessThan(resultIdx);
+      expect(
+        events.filter((e) => e.type === 'error').map((e) => e.error.message),
+        'a failed compaction is never an error event',
+      ).toEqual([]);
+      expect(compactsOf(events), 'a blocked compaction yields no compact').toEqual([]);
+      l7Record(
+        leg,
+        'compact_failed',
+        `error=${shapeOf(failures[0]!.error)} contains-hook-reason=${String(failures[0]!.error?.includes(PRECOMPACT_BLOCK_REASON))} result.localCommand=${String((events[resultIdx] as ResultEvent).localCommand)}`,
+      );
+    }, COMPACT_TEST_TIMEOUT_MS);
+
+    // (3b) compact-failed — `/compact` as the first message of a fresh session.
+    it('compact-failed (empty session): exactly one compact_failed { error } before the result, no compact, no boundary', async () => {
+      const leg = 'compact-failed-empty';
+      const events = await runCompactTurn('/compact', undefined);
+      const sequence = sequenceOf(events);
+      recordCompactTurn(leg);
+      l7Record(leg, 'unified-sequence', sequence);
+
+      const failures = compactFailuresOf(events);
+      expect(failures.length, `an empty-session /compact yields exactly one compact_failed. Sequence: ${sequence}`).toBe(1);
+      const emptyError = failures[0]!.error;
+      expect(typeof emptyError, `the empty-session compact_failed must carry its error text. Sequence: ${sequence}`).toBe(
+        'string',
+      );
+      expect((emptyError ?? '').trim().length, 'the empty-session compact_failed error must not be empty').toBeGreaterThan(0);
+      const resultIdx = events.findIndex((e) => e.type === 'result');
+      expect(resultIdx, `expected the turn's result. Sequence: ${sequence}`).toBeGreaterThanOrEqual(0);
+      expect(events.indexOf(failures[0]!), 'compact_failed must precede the turn result').toBeLessThan(resultIdx);
+      expect(compactsOf(events), 'an empty session yields no compact').toEqual([]);
+      expect(boundaryFrames().length, 'an empty session yields no compact_boundary frame').toBe(0);
+      expect(
+        events.filter((e) => e.type === 'error').map((e) => e.error.message),
+        'a failed compaction is never an error event',
+      ).toEqual([]);
+      l7Record(
+        leg,
+        'compact_failed',
+        `error=${shapeOf(failures[0]!.error)} result.localCommand=${String((events[resultIdx] as ResultEvent).localCommand)}`,
+      );
+    }, COMPACT_TEST_TIMEOUT_MS);
+
+    // (4) compact-subagent-probe — a subagent's compaction yields no compaction event on
+    // the main stream, and its PostCompact supplies no `summary` (M12 catalog; A01 L5).
+    // A foreground helper spawned with the Agent tool fills its own context with large
+    // Bash outputs past a low CLAUDE_CODE_AUTO_COMPACT_WINDOW (through `custom_env`), so
+    // the subagent session may compact. Precondition: a subagent compacted — some
+    // PreCompact / PostCompact hook input captured by the tap carries a non-empty
+    // `agent_id`. Without it the leg reports skip with "no subagent compacted", never
+    // pass (Outcome rule). When a subagent compacted it asserts: (1) no compaction event
+    // on the main stream for it — with no main-session compaction frame, no
+    // compact_started / compact / compact_failed at all; (2) no `compact.summary` equals
+    // or contains the subagent hook's `compact_summary` (cleaned as the adapter cleans
+    // it) or a distinctive substring of it. It still records, as [L7-RECORD] lines, the
+    // compaction frames that reached the main stream and the unified compaction events,
+    // and checks that the run ended (a result, or a terminal error / turn cap logged as
+    // a finding).
+    it('compact-subagent-probe: a subagent compaction yields no compaction event on the main stream and supplies no summary', async (ctx) => {
+      const window = process.env.E2E_CC_SUBAGENT_COMPACT_WINDOW || process.env.E2E_CC_AUTO_COMPACT_WINDOW || '60000';
+      const leg = 'compact-subagent-probe';
+      const events = await (async (): Promise<UnifiedEvent[]> => {
+        sdkCompactTap.start();
+        try {
+          return await collectE2E(
+            createAdapter('claude-code').execute({
+              prompt:
+                'Use the Agent tool exactly once, in the foreground (run_in_background: false), to start a helper ' +
+                'agent with this prompt: "Run these Bash commands one at a time, each as its own separate tool call, ' +
+                'waiting for each result before the next: `seq 1 3000`, `seq 3001 6000`, `seq 6001 9000`, ' +
+                '`seq 9001 12000`, `seq 12001 15000`, `seq 15001 18000`. Do not combine them, do not pipe or ' +
+                'truncate their output. After the last one, reply with exactly: HELPER DONE." ' +
+                'Do not run any of these commands yourself. Wait for the helper to report, then reply with exactly: DONE.',
+              systemPrompt:
+                'You delegate work to a helper agent with the Agent tool exactly as instructed and never run the ' +
+                'delegated commands yourself.',
+              model: MODEL,
+              maxTurns: 8,
+              architectureConfig: { custom_env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: window } },
+            }),
+            COMPACT_STREAM_BOUND_MS,
+          );
+        } finally {
+          sdkCompactTap.stop();
+        }
+      })();
+      const sequence = sequenceOf(events);
+      const frames = sdkCompactTap.frames;
+      l7Record(leg, 'window', `CLAUDE_CODE_AUTO_COMPACT_WINDOW=${window} (custom_env)`);
+      l7Record(leg, 'frame-order', sdkCompactTap.timeline.join(' → ') || '(no frames)');
+      l7Record(leg, 'unified-sequence', sequence);
+
+      // The main session: the session id of the run's system:init (or of the first frame
+      // carrying one). A frame is a subagent frame when its `parent_tool_use_id` is set.
+      const sessionOf = (f: Record<string, unknown>): string | undefined =>
+        typeof f.session_id === 'string' ? f.session_id : undefined;
+      const parentOf = (f: Record<string, unknown>): string | undefined =>
+        typeof f.parent_tool_use_id === 'string' && f.parent_tool_use_id.length > 0 ? f.parent_tool_use_id : undefined;
+      const initFrame = frames.find((f) => f.type === 'system' && f.subtype === 'init');
+      const mainSessionId = (initFrame && sessionOf(initFrame)) ?? frames.map(sessionOf).find((s) => s !== undefined);
+      const foreignSession = (f: Record<string, unknown>): boolean => {
+        const s = sessionOf(f);
+        return s !== undefined && mainSessionId !== undefined && s !== mainSessionId;
+      };
+      const subagentFrames = frames.filter((f) => parentOf(f) !== undefined || foreignSession(f));
+      const sessionIds = [...new Set(frames.map(sessionOf).filter((s): s is string => s !== undefined))];
+      l7Record(
+        leg,
+        'subagent-frames',
+        `count=${subagentFrames.length} with-parent_tool_use_id=${frames.filter((f) => parentOf(f) !== undefined).length} ` +
+          `foreign-session=${frames.filter(foreignSession).length} session-ids=${sessionIds.length} ` +
+          `with-agent_id=${frames.filter((f) => f.agent_id !== undefined).length}`,
+      );
+
+      const subagentStarts = events.filter((e) => e.type === 'subagent_started');
+      const agentCalls = events.filter(
+        (e) => e.type === 'tool_use' && !e.isSubagent && (e.toolName === 'Agent' || e.toolName === 'Task'),
+      );
+
+      // Precondition: a subagent compacted — a PreCompact / PostCompact hook input with a
+      // non-empty agent_id. Covers "no subagent ran" too: then no such input exists.
+      const agentIdOf = (input: unknown): string | undefined => {
+        const id = (input as { agent_id?: unknown } | null)?.agent_id;
+        return typeof id === 'string' && id.length > 0 ? id : undefined;
+      };
+      const subagentHookInputs = sdkCompactTap.hookInputs.filter(
+        (h) => (h.event === 'PreCompact' || h.event === 'PostCompact') && agentIdOf(h.input) !== undefined,
+      );
+      if (subagentHookInputs.length === 0) {
+        l7Record(
+          leg,
+          'outcome',
+          `no subagent compacted (subagent_started=${subagentStarts.length}, Agent/Task calls=${agentCalls.length}, ` +
+            `subagent frames=${subagentFrames.length})`,
+        );
+        console.warn(
+          `[INCONCLUSIVE] ${leg}: no subagent compacted — no PreCompact / PostCompact hook input carried an agent_id. ` +
+            `Sequence: ${sequence}`,
+        );
+        ctx.skip();
+        return;
+      }
+      l7Record(
+        leg,
+        'outcome',
+        `subagent compacted (hook inputs with agent_id: ${subagentHookInputs.map((h) => `${h.event}(${agentIdOf(h.input)})`).join(', ')})`,
+      );
+
+      // Compaction frames on the main stream, split by whose session they belong to.
+      const isCompactionFrame = (f: Record<string, unknown>): boolean =>
+        f.type === 'system' &&
+        (f.subtype === 'compact_boundary' || (f.subtype === 'status' && f.status === 'compacting'));
+      const compactionFrames = frames.filter(isCompactionFrame);
+      const subagentCompaction = compactionFrames.filter((f) => parentOf(f) !== undefined || foreignSession(f));
+      const mainCompaction = compactionFrames.filter((f) => !subagentCompaction.includes(f));
+      const describeFrame = (f: Record<string, unknown>): string =>
+        `${sdkCompactTap.label(f)} parent_tool_use_id=${parentOf(f) ?? 'null'} ` +
+        `session=${foreignSession(f) ? 'foreign' : sessionOf(f) === undefined ? 'absent' : 'main'}` +
+        (f.subtype === 'compact_boundary' ? ` compact_metadata=${shapeOf(f.compact_metadata)}` : '');
+      compactionFrames.forEach((f, i) => l7Record(leg, `compaction-frame[${i}]`, describeFrame(f)));
+      l7Record(
+        leg,
+        'subagent-compaction-on-main-stream',
+        `${subagentCompaction.length > 0} (subagent compaction frames=${subagentCompaction.length}, ` +
+          `main-session compaction frames=${mainCompaction.length}, ` +
+          `compact_boundary with parent_tool_use_id=${subagentCompaction.filter((f) => f.subtype === 'compact_boundary').length}, ` +
+          `status compacting with parent_tool_use_id=${subagentCompaction.filter((f) => f.subtype === 'status').length})`,
+      );
+
+      // Unified compaction events, and whether each fell inside a subagent's lifetime.
+      const compactionEvents = events.filter(
+        (e) => e.type === 'compact_started' || e.type === 'compact' || e.type === 'compact_failed',
+      );
+      const insideSubagent = (idx: number): boolean => {
+        let open = 0;
+        for (const e of events.slice(0, idx)) {
+          if (e.type === 'subagent_started') open += 1;
+          if (e.type === 'subagent_completed') open = Math.max(0, open - 1);
+        }
+        return open > 0;
+      };
+      compactionEvents.forEach((e, i) =>
+        l7Record(
+          leg,
+          `unified-compaction-event[${i}]`,
+          `${e.type}${e.type === 'compact' ? ` trigger=${e.trigger}` : ''} inside-subagent-lifetime=${insideSubagent(events.indexOf(e))}`,
+        ),
+      );
+      l7Record(
+        leg,
+        'unified-compaction-events-for-subagent',
+        `${subagentCompaction.length > 0 && compactionEvents.length > 0 && mainCompaction.length === 0} ` +
+          `(compact_started=${events.filter((e) => e.type === 'compact_started').length}, ` +
+          `compact=${events.filter((e) => e.type === 'compact').length}, ` +
+          `compact_failed=${events.filter((e) => e.type === 'compact_failed').length}; ` +
+          `main-session compaction frames=${mainCompaction.length})`,
+      );
+      if (subagentCompaction.length === 0) {
+        l7Record(leg, 'note', 'a subagent compacted (hook evidence) and no subagent compaction frame reached the main stream');
+      }
+
+      // (1) No compaction event on the main stream for the subagent's compaction. With no
+      // main-session compaction frame, any compaction event could only be the subagent's.
+      if (mainCompaction.length === 0) {
+        expect(
+          compactionEvents.map((e) => e.type),
+          `a subagent compaction must yield no compact_started / compact / compact_failed on the main stream. Sequence: ${sequence}`,
+        ).toEqual([]);
+      } else {
+        l7Record(
+          leg,
+          'note',
+          `the main session also compacted (${mainCompaction.length} frame(s)); compaction events are not attributed, ` +
+            'so assertion (1) is not applied in this run',
+        );
+      }
+
+      // (2) The subagent's PostCompact supplies no `summary` of any compact.
+      const summaries = compactsOf(events)
+        .map((c) => c.summary)
+        .filter((s): s is string => typeof s === 'string');
+      for (const { event, input } of subagentHookInputs) {
+        if (event !== 'PostCompact') continue;
+        const cleaned = compactSummaryFromHookInput(input);
+        l7Record(
+          leg,
+          `subagent-PostCompact(${agentIdOf(input)}).compact_summary`,
+          cleaned === undefined ? 'absent after cleaning' : `string(${cleaned.length})`,
+        );
+        if (cleaned === undefined) continue;
+        // A distinctive substring: the longest line of the cleaned summary, cut to 80
+        // characters, when it is long enough not to occur by chance.
+        const longestLine = cleaned
+          .split('\n')
+          .map((l) => l.trim())
+          .reduce((a, b) => (b.length > a.length ? b : a), '');
+        const distinctive = longestLine.length >= 40 ? longestLine.slice(0, 80) : undefined;
+        for (const summary of summaries) {
+          expect(summary, `a compact.summary equals the subagent's PostCompact summary. Sequence: ${sequence}`).not.toBe(
+            cleaned,
+          );
+          expect(summary, "a compact.summary contains the subagent's PostCompact summary").not.toContain(cleaned);
+          if (distinctive !== undefined) {
+            expect(summary, "a compact.summary contains a distinctive part of the subagent's PostCompact summary").not.toContain(
+              distinctive,
+            );
+          }
+        }
+      }
+
+      // The run ended.
+      const isErrorResult = frames.some((f) => f.type === 'result' && f.is_error === true);
+      l7Record(leg, 'is_error-result', isErrorResult ? 'yes' : 'no');
+      if (events.some((e) => e.type === 'result')) return;
+      const errors = events.filter((e) => e.type === 'error');
+      if (errors.length > 0) {
+        console.log(
+          `[FINDING] ${leg}: the run ended with an error event, not a result: ${errors.map((e) => e.error.message).join(' | ')}`,
+        );
+        return;
+      }
+      assertRunEndedOrHitTurnCap(events, leg);
+    }, COMPACT_TEST_TIMEOUT_MS);
   });
 
   // --- M12 scenario: mcp elicitation (elicitation_request / onElicitation bridge) ---
